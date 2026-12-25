@@ -9,8 +9,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Only the job that publishes gets to write to the repository.
 permissions:
-  contents: write
+  contents: read
 
 # Two pushes in quick succession must not race for the same version.
 concurrency:
@@ -57,6 +58,8 @@ jobs:
   release:
     name: Build and publish
     needs: goldens
+    permissions:
+      contents: write
     if: "!contains(github.event.head_commit.message, '[skip ci]')"
     runs-on: ubuntu-latest
 

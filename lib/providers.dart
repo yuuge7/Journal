@@ -22,6 +22,28 @@ final backupServiceProvider = Provider<BackupService>(
 );
 
 // ---------------------------------------------------------------------------
+// Today
+// ---------------------------------------------------------------------------
+
+/// The current calendar day. Everything that depends on "today" watches this.
+///
+/// Android keeps an app in memory for days, and a query that asked for the
+/// date once would go on showing yesterday's memories, streak and activity.
+/// The app shell calls [refresh] at midnight and whenever it is resumed.
+class TodayNotifier extends Notifier<DateTime> {
+  @override
+  DateTime build() => localDay(DateTime.now());
+  void refresh() {
+    final day = localDay(DateTime.now());
+    if (day != state) state = day;
+  }
+}
+
+final todayProvider = NotifierProvider<TodayNotifier, DateTime>(
+  TodayNotifier.new,
+);
+
+// ---------------------------------------------------------------------------
 // Feed state
 // ---------------------------------------------------------------------------
 
@@ -60,7 +82,7 @@ final feedProvider = StreamProvider<List<Entry>>((ref) {
     journalId: ref.watch(selectedJournalProvider),
     search: ref.watch(searchQueryProvider),
     titlesOnly: ref.watch(titlesOnlyProvider),
-    year: ref.watch(thisYearProvider) ? DateTime.now().year : null,
+    year: ref.watch(thisYearProvider) ? ref.watch(todayProvider).year : null,
     limit: ref.watch(feedLimitProvider),
     before: ref.watch(feedBeforeProvider),
   );
@@ -71,7 +93,7 @@ final tagsProvider = StreamProvider<List<Tag>>(
 );
 
 final throwbackProvider = StreamProvider<List<Entry>>(
-  (ref) => ref.watch(databaseProvider).watchThrowback(DateTime.now()),
+  (ref) => ref.watch(databaseProvider).watchThrowback(ref.watch(todayProvider)),
 );
 final latestDraftProvider = StreamProvider<Entry?>(
   (ref) => ref.watch(databaseProvider).watchLatestDraft(),
@@ -87,7 +109,8 @@ final entriesOnDayProvider = StreamProvider.family<List<Entry>, DateTime>(
 );
 
 final streaksProvider = StreamProvider<StreakInfo>(
-  (ref) => ref.watch(databaseProvider).watchStreaks(),
+  (ref) =>
+      ref.watch(databaseProvider).watchStreaks(today: ref.watch(todayProvider)),
 );
 
 final globalStatsProvider = StreamProvider<GlobalStats>(
@@ -95,7 +118,9 @@ final globalStatsProvider = StreamProvider<GlobalStats>(
 );
 
 final activityProvider = StreamProvider<List<DayCount>>(
-  (ref) => ref.watch(databaseProvider).watchLast30DaysActivity(),
+  (ref) => ref
+      .watch(databaseProvider)
+      .watchLast30DaysActivity(today: ref.watch(todayProvider)),
 );
 
 // ---------------------------------------------------------------------------
@@ -153,7 +178,9 @@ final deletedJournalsProvider = StreamProvider<List<Journal>>(
   (ref) => ref.watch(databaseProvider).watchDeletedJournals(),
 );
 final memoriesProvider = StreamProvider.family<List<Entry>, String>(
-  (ref, kind) => ref.watch(databaseProvider).watchMemories(kind),
+  (ref, kind) => ref
+      .watch(databaseProvider)
+      .watchMemories(kind, today: ref.watch(todayProvider)),
 );
 final entryTagsProvider = StreamProvider.autoDispose.family<List<Tag>, int>(
   (ref, id) => ref

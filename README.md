@@ -104,6 +104,8 @@ then per chunk: cipherLen (4 B BE) | nonce (12 B) | ciphertext | GCM tag (16 B)
 - Associated data authenticates the header and chunk sequence. An authenticated empty final chunk detects truncation, including removal of whole chunks.
 - The ZIP contains `manifest.json`, `journals.json`, `tags.json`, streaming `entries.ndjson`, and `images/` (photos and voice attachments).
 - Export decrypts and reopens the result to verify its manifest and entry count before offering it to the user.
+- New backups need a password of at least 8 characters. Attachments whose file is no longer on the device are left out of the export and counted for the user, rather than blocking it.
+- Notebooks are matched by name and one to one, so two with the same name stay two. A notebook in use never absorbs one the backup had in the bin; if only a binned notebook matches one in use, it is restored so its entries are visible.
 - Import validates paths and every entry before a database transaction. Files are copied under fresh names; matching entry IDs are skipped or replaced according to the user's choice.
 - Invalid file, truncated data, wrong password and damaged authenticated data have distinct errors. A damaged password-verifier/header can also look like a wrong password; version-1 first-chunk authentication cannot distinguish wrong passwords from damage.
 - Version-1 containers remain readable. Legacy entries receive deterministic IDs on import so repeated legacy imports also deduplicate.
@@ -111,7 +113,7 @@ then per chunk: cipherLen (4 B BE) | nonce (12 B) | ciphertext | GCM tag (16 B)
 
 ### Schema and retention
 
-Schema version 4 adds stable entry IDs, a locally computed month/day search key, optional location, notebook order/archive state and deletion timestamps. Migration snapshots for versions 3 and 4 and a data-integrity migration test are committed. Calendar queries use indexed local-midnight ranges; analytics project metadata without loading entry bodies. Attachment/tag subscriptions cover rendered entries. Expired bin items and unreferenced attachment files are swept on startup.
+Schema version 4 adds stable entry IDs, a locally computed month/day search key, optional location, notebook order/archive state and deletion timestamps. Migration snapshots for versions 3 and 4 and a data-integrity migration test are committed. Calendar queries use indexed local-midnight ranges; analytics project metadata without loading entry bodies. Attachment/tag subscriptions cover rendered entries. Expired bin items, unreferenced attachment files, and leftover exports, imports and recordings in the cache are swept on startup. Restoring an entry also restores its notebook if that is in the bin.
 
 ## Getting started
 
@@ -246,6 +248,8 @@ Nothing else needs to be touched to cut a release — merge to `main` and the ta
 Worth knowing before you dig in:
 
 - `isDraft` means "the editor never closed cleanly", i.e. crash recovery. Both the Done button and system back finalise an entry; drafts are excluded from streaks, calendar dots and statistics, so anything that leaves an entry stuck as a draft silently zeroes the user's stats.
+- "Today" comes from `todayProvider`, which the app shell moves on at midnight and on resume. A query that calls `DateTime.now()` itself goes stale while the app stays in memory.
+- Leaving a new entry that still holds only its template files nothing; pressing Done keeps it. Opening an entry without editing it only adds to its writing time.
 - Every calendar, streak, throwback and activity query keys off `entryDate` (the day an entry belongs to), never `createdAt`.
 - `backup_service.dart` streams in both directions on purpose — keep any change to it streaming.
 - File import and saving use the Android Storage Access Framework through the `journal/save_file` channel. Journal explains the import policy in its own sheet before opening the required system document picker.

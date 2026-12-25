@@ -12,6 +12,7 @@ import '../theme/app_theme.dart';
 import '../theme/tokens.dart';
 import 'formatting.dart';
 import 'mood_meter.dart';
+import 'undo_snack_bar.dart';
 
 /// One entry in a list.
 ///
@@ -47,7 +48,8 @@ class EntryRow extends ConsumerWidget {
     final text = Theme.of(context).textTheme;
     final tags = ref.watch(entryTagsProvider(entry.id)).value ?? const <Tag>[];
     final thumbName = ref.watch(entryThumbProvider(entry.id)).value;
-    final journals = ref.watch(journalsProvider).value ?? const <Journal>[];
+    // Archived notebooks too: their entries stay in the feed.
+    final journals = ref.watch(allJournalsProvider).value ?? const <Journal>[];
     final journal = journals.where((j) => j.id == entry.journalId).firstOrNull;
 
     final query = ref.watch(searchQueryProvider);
@@ -61,7 +63,9 @@ class EntryRow extends ConsumerWidget {
 
     return Dismissible(
       key: ValueKey('entry-${entry.id}'),
-      direction: DismissDirection.endToStart,
+      direction: onSelect == null
+          ? DismissDirection.endToStart
+          : DismissDirection.none,
       background: Container(
         color: t.danger,
         alignment: Alignment.centerRight,
@@ -101,7 +105,8 @@ class EntryRow extends ConsumerWidget {
                   builder: (_) => EditorScreen(entryId: entry.id),
                 ),
               ),
-          onLongPress: () => _delete(context, ref),
+          // While entries are being selected, a slow tap must not delete one.
+          onLongPress: onSelect ?? () => _delete(context, ref),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(0, 11, 20, 13),
             child: Row(
@@ -213,15 +218,13 @@ class EntryRow extends ConsumerWidget {
 
   Future<void> _delete(BuildContext context, WidgetRef ref) async {
     final db = ref.read(databaseProvider);
+    // Taken first: the row, and its context, may be gone after the delete.
+    final messenger = ScaffoldMessenger.of(context);
     await db.deleteEntry(entry.id);
-    if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: const Text('Moved to recently deleted'),
-        action: SnackBarAction(
-          label: 'Undo',
-          onPressed: () => db.restoreEntry(entry.id),
-        ),
+    messenger.showSnackBar(
+      undoSnackBar(
+        'Moved to recently deleted',
+        () => db.restoreEntry(entry.id),
       ),
     );
   }

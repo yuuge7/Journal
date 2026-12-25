@@ -5,6 +5,8 @@ import '../data/database.dart';
 import '../providers.dart';
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
+import '../widgets/formatting.dart';
+import '../widgets/undo_snack_bar.dart';
 import 'bin_screen.dart';
 import 'editor_screen.dart';
 
@@ -79,7 +81,7 @@ class JournalsScreen extends ConsumerWidget {
               ),
               title: Text(j.name),
               subtitle: Text(
-                '${entries.length} entries \u00b7 ${entries.fold<int>(0, (s, e) => s + e.wordCount)} words${j.archived ? " \u00b7 archived" : ""}\n${last == null ? "No writing yet" : "Last written ${last.toString().substring(0, 10)}"}',
+                '${formatCount(entries.length, 'entry', 'entries')} \u00b7 ${formatWords(entries.fold<int>(0, (s, e) => s + e.wordCount))}${j.archived ? " \u00b7 archived" : ""}\n${last == null ? "No writing yet" : "Last written ${last.toString().substring(0, 10)}"}',
               ),
               trailing: PopupMenuButton<String>(
                 onSelected: (action) async {
@@ -183,12 +185,9 @@ class JournalsScreen extends ConsumerWidget {
       await db.deleteJournal(journal.id);
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: const Text('Notebook moved to recently deleted'),
-            action: SnackBarAction(
-              label: 'Undo',
-              onPressed: () => db.restoreJournal(journal.id),
-            ),
+          undoSnackBar(
+            'Notebook moved to recently deleted',
+            () => db.restoreJournal(journal.id),
           ),
         );
       }

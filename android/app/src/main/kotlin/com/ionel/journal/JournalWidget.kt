@@ -19,7 +19,8 @@ class JournalWidget : AppWidgetProvider() {
             val written = prefs.getBoolean("written", false) && prefs.getString("day", "") == today
             views.setTextViewText(R.id.widget_title, if (written) "● Written today" else "○ A page for today")
             val savedDay = prefs.getString("day", "")
-            val format = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+            // Parsed as UTC, where every day has 24 hours. In local time the 23-hour day of a DST change rounds two days down to one.
+            val format = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
             val age = try { (format.parse(today)!!.time - format.parse(savedDay!!)!!.time) / 86400000 } catch (_: Exception) { 99L }
             val streak = if (age in 0..1) prefs.getInt("streak", 0) else 0
             views.setTextViewText(R.id.widget_streak, "$streak day streak")

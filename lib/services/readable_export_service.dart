@@ -9,6 +9,29 @@ import 'package:pdf/widgets.dart' as pw;
 import '../data/database.dart';
 import 'attachment_service.dart';
 
+/// [text] in pieces of at most about [limit] characters for the PDF layout.
+///
+/// Breaks only between lines or words, so no word is cut in two and no emoji
+/// is split into halves that cannot be encoded.
+List<String> pdfBlocks(String text, {int limit = 800}) {
+  final blocks = <String>[];
+  for (final line in text.split('\n')) {
+    var rest = line.trimRight();
+    while (rest.length > limit) {
+      var cut = rest.lastIndexOf(' ', limit);
+      if (cut <= 0) {
+        cut = limit;
+        final unit = rest.codeUnitAt(cut);
+        if (unit >= 0xDC00 && unit <= 0xDFFF) cut--;
+      }
+      blocks.add(rest.substring(0, cut));
+      rest = rest.substring(cut).trimLeft();
+    }
+    if (rest.isNotEmpty) blocks.add(rest);
+  }
+  return blocks;
+}
+
 class ReadableExportService {
   ReadableExportService(this.db, this.attachments);
   final AppDatabase db;
@@ -48,7 +71,7 @@ class ReadableExportService {
         if (deletedJournals.contains(entry.journalId)) continue;
         final tags = await db.tagsForEntry(entry.id);
         sink.writeln(
-          '## ${entry.title.isEmpty ? DateFormat.yMMMMd().format(entry.entryDate) : entry.title}\n',
+          '## ${entry.title.isEmpty ? DateFormat.yMMMMd().format(entry.entryDate) : entry.title.replaceAll(RegExp(r'\s*\n\s*'), ' ')}\n',
         );
         sink.writeln(
           'Filed under ${DateFormat.yMMMMd().format(entry.entryDate)} · written ${DateFormat.yMMMMd().format(entry.createdAt)}\n',
@@ -116,26 +139,27 @@ class ReadableExportService {
           pw.Paragraph(text: 'Location: ${entry.location}'),
       ];
       // Keep blocks short enough for any page size while MultiPage flows them.
-      for (var i = 0; i < entry.plainText.length; i += 800) {
-        parts.add(
-          pw.Paragraph(
-            text: entry.plainText.substring(
-              i,
-              (i + 800).clamp(0, entry.plainText.length),
-            ),
-          ),
-        );
+      for (final block in pdfBlocks(entry.plainText)) {
+        parts.add(pw.Paragraph(text: block, textAlign: pw.TextAlign.left));
       }
       for (final attachment in await db.attachmentsForEntry(entry.id)) {
         final file = await attachments.fileFor(attachment.fileName);
         if (!attachment.fileName.endsWith('.m4a') && await file.exists()) {
-          parts.add(
-            pw.Image(
-              pw.MemoryImage(await file.readAsBytes()),
-              height: 240,
-              fit: pw.BoxFit.contain,
-            ),
-          );
+          try {
+            parts.add(
+              pw.Image(
+                pw.MemoryImage(await file.readAsBytes()),
+                height: 240,
+                fit: pw.BoxFit.contain,
+              ),
+            );
+          } catch (_) {
+            // HEIC and damaged files cannot be drawn in a PDF. One such photo
+            // must not cost the reader the whole copy.
+            parts.add(
+              pw.Paragraph(text: '[A photo that could not be included]'),
+            );
+          }
         }
       }
       doc.addPage(

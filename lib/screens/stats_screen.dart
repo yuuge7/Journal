@@ -24,6 +24,7 @@ class StatsScreen extends ConsumerWidget {
     final streaks = ref.watch(streaksProvider).value;
     final stats = ref.watch(globalStatsProvider).value;
     final activity = ref.watch(activityProvider).value ?? const <DayCount>[];
+    ref.watch(todayProvider);
 
     return Scaffold(
       body: SafeArea(

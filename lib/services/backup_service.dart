@@ -52,6 +52,33 @@ class BackupService {
         secretKey: key,
       )).bytes.sublist(0, 16);
 
+  /// Deletes what an earlier run left in the temporary directory.
+  ///
+  /// An export or import that Android kills half way leaves the unencrypted
+  /// archive behind, and a shared copy has to outlive the share sheet. Both
+  /// are removed on a later start. Anything younger than [olderThan] is kept,
+  /// because another app may still be reading a file it was just sent.
+  static Future<void> clearStaleFiles(
+    Directory temp, {
+    Duration olderThan = const Duration(hours: 1),
+  }) async {
+    if (!await temp.exists()) return;
+    final ours = RegExp(
+      r'^(journal-[0-9a-f-]+(\.(mjbackup|pdf|md|md\.zip))?|import-\d+\.mjbackup|voice-\d+\.m4a|share_plus)$',
+    );
+    final cutoff = DateTime.now().subtract(olderThan);
+    await for (final item in temp.list(followLinks: false)) {
+      if (!ours.hasMatch(p.basename(item.path))) continue;
+      try {
+        if ((await item.stat()).modified.isBefore(cutoff)) {
+          await item.delete(recursive: true);
+        }
+      } on FileSystemException {
+        // Still in use. The next start tries again.
+      }
+    }
+  }
+
   Future<BackupSummary> summary() async {
     final count = db.entries.id.count();
     final row = await (db.selectOnly(
@@ -66,9 +93,13 @@ class BackupService {
     return BackupSummary(row.read(count) ?? 0, files.length, bytes);
   }
 
+  /// [onMissingFiles] is told how many attachments have a row but no file.
+  /// They are left out of the backup: refusing to export would leave someone
+  /// with one lost photo unable to back up anything at all.
   Future<File> export(
     String password, {
     void Function(BackupProgress)? onProgress,
+    void Function(int count)? onMissingFiles,
   }) async {
     final work = await _work();
     final zip = File(p.join(work.path, 'plain.zip'));
@@ -85,6 +116,7 @@ class BackupService {
       final ndjson = File(p.join(work.path, 'entries.ndjson'));
       final sink = ndjson.openWrite();
       final referencedFiles = <String>{};
+      var missing = 0;
       try {
         while (true) {
           final page =
@@ -95,9 +127,16 @@ class BackupService {
                   .get();
           if (page.isEmpty) break;
           for (final e in page) {
-            final files = (await db.attachmentsForEntry(
-              e.id,
-            )).map((a) => a.fileName).toList();
+            final files = <String>[];
+            for (final a in await db.attachmentsForEntry(e.id)) {
+              if (await (await attachmentService.fileFor(
+                a.fileName,
+              )).exists()) {
+                files.add(a.fileName);
+              } else {
+                missing++;
+              }
+            }
             referencedFiles.addAll(files);
             sink.writeln(
               jsonEncode({
@@ -170,11 +209,10 @@ class BackupService {
         }
         await encoder.addFile(ndjson, 'entries.ndjson');
         for (final name in referencedFiles) {
-          final file = await attachmentService.fileFor(name);
-          if (!await file.exists()) {
-            throw FormatException('Attachment is missing: $name');
-          }
-          await encoder.addFile(file, 'images/$name');
+          await encoder.addFile(
+            await attachmentService.fileFor(name),
+            'images/$name',
+          );
         }
       } finally {
         await encoder.close();
@@ -205,6 +243,7 @@ class BackupService {
       if (actual != count) {
         throw const FormatException('Backup entry count does not match');
       }
+      if (missing > 0) onMissingFiles?.call(missing);
       onProgress?.call(const BackupProgress('Backup verified', 1));
       return out;
     } catch (_) {
@@ -446,12 +485,36 @@ class BackupService {
       var imported = 0, processed = 0;
       await db.transaction(() async {
         final journalMap = <int, int>{}, tagMap = <int, int>{};
-        for (final raw in journals) {
+        // Notebooks are matched by name, but names are not unique: each one on
+        // this device can stand for only one in the backup. A notebook in use
+        // never matches one the backup had in the bin, which would bring its
+        // deleted writing back. Those in use go first so they get first pick.
+        final ordered = [
+          ...journals.where((j) => (j as Map)['deletedAt'] == null),
+          ...journals.where((j) => (j as Map)['deletedAt'] != null),
+        ];
+        for (final raw in ordered) {
           final j = raw as Map;
-          final existing =
-              await (db.select(db.journals)
-                    ..where((t) => t.name.equals(j['name'] as String)))
-                  .getSingleOrNull();
+          final wasDeleted = j['deletedAt'] != null;
+          final sameName =
+              (await (db.select(db.journals)
+                        ..where(
+                          (t) =>
+                              t.name.equals(clipText(j['name'] as String, 64)),
+                        )
+                        ..orderBy([(t) => OrderingTerm.asc(t.id)]))
+                      .get())
+                  .where((t) => !journalMap.containsValue(t.id))
+                  .toList();
+          var existing = sameName
+              .where((t) => (t.deletedAt != null) == wasDeleted)
+              .firstOrNull;
+          if (existing == null && !wasDeleted && sameName.isNotEmpty) {
+            // Only a deleted copy is left here. Restoring into the bin would
+            // hide every entry and purge them later, so it comes back first.
+            existing = sameName.first;
+            await db.restoreJournal(existing.id);
+          }
           final id =
               existing?.id ??
               await db.createJournal(
@@ -484,12 +547,13 @@ class BackupService {
                 .transform(const LineSplitter())) {
           if (line.trim().isEmpty) continue;
           final e = jsonDecode(line) as Map;
-          final stableId =
-              e['stableId'] as String? ??
-              const Uuid().v5(
-                Namespace.url.value,
-                '${e['createdAt']}|${e['entryDate']}|${e['contentJson']}',
-              );
+          final storedId = e['stableId'] as String? ?? '';
+          final stableId = storedId.isNotEmpty
+              ? storedId
+              : const Uuid().v5(
+                  Namespace.url.value,
+                  '${e['createdAt']}|${e['entryDate']}|${e['contentJson']}',
+                );
           final existing = await (db.select(
             db.entries,
           )..where((t) => t.stableId.equals(stableId))).getSingleOrNull();
@@ -502,6 +566,7 @@ class BackupService {
             );
           }
           final plain = e['plainText'] as String? ?? '';
+          final mood = e['mood'] as int?;
           final value = EntriesCompanion(
             journalId: Value(journalId),
             stableId: Value(stableId),
@@ -513,7 +578,7 @@ class BackupService {
             updatedAt: Value(DateTime.parse(e['updatedAt'] as String)),
             wordCount: Value(countWords(plain)),
             writingSeconds: Value(e['writingSeconds'] as int? ?? 0),
-            mood: Value(e['mood'] as int?),
+            mood: Value(mood == null || mood < 1 || mood > 5 ? null : mood),
             isDraft: Value(e['isDraft'] as bool? ?? false),
             location: Value(e['location'] as String?),
             deletedAt: Value(

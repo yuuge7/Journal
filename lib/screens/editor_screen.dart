@@ -20,6 +20,7 @@ import '../widgets/formatting.dart';
 import '../widgets/mood_meter.dart';
 import '../widgets/template_sheet.dart';
 import '../widgets/entry_link_sheet.dart';
+import '../widgets/undo_snack_bar.dart';
 
 class EditorScreen extends ConsumerStatefulWidget {
   const EditorScreen({
@@ -67,6 +68,20 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   bool _hasEdited = false;
   StreamSubscription? _dirtySub;
   bool _closing = false;
+
+  /// The entry was a draft when it was opened, so the last session on it did
+  /// not end cleanly. Autosave marks every entry a draft while it is edited;
+  /// that is not a recovery and must not be announced as one.
+  bool _recovered = false;
+
+  /// Text of the template a new entry started from. Until something is added
+  /// to it there is nothing of the writer's own to keep.
+  String? _templateText;
+
+  /// The app is in front, and no other full screen covers this one.
+  bool _foreground = true;
+  bool _uncovered = true;
+  Future<void>? _voiceTask;
   bool _recording = false;
   bool _hasAttachments = false;
   late final AppDatabase _database;
@@ -77,25 +92,67 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      if (!_closing) _stopwatch.start();
-    } else {
-      _stopwatch.stop();
+    _foreground = state == AppLifecycleState.resumed;
+    _syncClock();
+    if (!_foreground) {
       if (_recording && !_closing) _voice();
-      if (_quill != null && !_isEmpty && !_closing) {
+      // A covered page was saved before it was left, and may be older than the
+      // copy open on top of it.
+      if (_quill != null && _uncovered && !_isUntouched && !_closing) {
         _persist(draft: _isDraft || _hasEdited).catchError((Object e) {});
       }
     }
   }
 
-  void _documentShortcuts() {
-    if (_shortcutBusy || _quill == null) return;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Tickers are muted for a route that another full screen covers, and for
+    // everything behind the app lock. Neither is time spent at this page.
+    _uncovered = TickerMode.valuesOf(context).enabled;
+    _syncClock();
+  }
+
+  void _syncClock() {
+    if (_foreground && _uncovered && !_closing) {
+      _stopwatch.start();
+    } else {
+      _stopwatch.stop();
+    }
+  }
+
+  /// The text between the start of the line and the cursor.
+  (int, String)? _linePrefix() {
     final q = _quill!;
     final offset = q.selection.baseOffset;
     final plain = q.document.toPlainText();
-    if (offset < 0 || offset > plain.length) return;
+    if (offset < 0 || offset > plain.length) return null;
     final start = plain.lastIndexOf('\n', offset > 0 ? offset - 1 : 0) + 1;
-    final prefix = plain.substring(start.clamp(0, offset), offset);
+    return (start, plain.substring(start.clamp(0, offset), offset));
+  }
+
+  void _updateInlineTag() {
+    if (_shortcutBusy || _quill == null || !mounted) return;
+    final line = _linePrefix();
+    if (line == null) return;
+    final tag = RegExp(
+      r'(?:^|\s)#([\p{L}\p{N}\p{M}_-]*)$',
+      unicode: true,
+    ).firstMatch(line.$2)?.group(1);
+    if (_inlineTag != tag) setState(() => _inlineTag = tag);
+  }
+
+  /// Applies `# `, `- `, `[[` and the like, right after they are typed.
+  ///
+  /// Only ever called for typing. Reacting to the cursor alone turned a line
+  /// that already began with "- " into a list when it was tapped, undid every
+  /// Undo of a shortcut, and reopened the link sheet as soon as it was closed.
+  void _documentShortcuts() {
+    if (_shortcutBusy || _quill == null) return;
+    final q = _quill!;
+    final line = _linePrefix();
+    if (line == null) return;
+    final (start, prefix) = line;
     final markers = <String, Attribute>{
       '# ': Attribute.h1,
       '## ': Attribute.h2,
@@ -115,24 +172,30 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       q.formatSelection(attribute);
       _shortcutBusy = false;
     }
-    final tag = RegExp(r'(?:^|\s)#([\w-]*)$').firstMatch(prefix);
-    if (mounted && _inlineTag != tag?.group(1)) {
-      setState(() => _inlineTag = tag?.group(1));
-    }
     if (prefix.endsWith('[[') && !_shortcutBusy) {
       _shortcutBusy = true;
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _linkEntry().whenComplete(() => _shortcutBusy = false),
-      );
+      _linkEntry().whenComplete(() => _shortcutBusy = false);
     }
   }
 
   Future<void> _linkEntry() async {
+    if (_entryId == null && !_isUntouched) {
+      // The sheet leaves this entry out by its id, so it needs to have one.
+      try {
+        await _persist(draft: true);
+      } catch (_) {
+        // The footer says the save failed; linking still works.
+      }
+      if (!mounted || _closing) return;
+    }
     final chosen = await showEntryLinkSheet(context, excludeId: _entryId);
     if (chosen == null || _quill == null || !mounted) return;
     final q = _quill!;
-    final offset = q.selection.baseOffset;
     final plain = q.document.toPlainText();
+    // No cursor yet when the menu is used before the page is tapped.
+    final last = plain.isEmpty ? 0 : plain.length - 1;
+    final cursor = q.selection.baseOffset;
+    final offset = cursor < 0 || cursor > last ? last : cursor;
     final remove = offset >= 2 && plain.substring(offset - 2, offset) == '[['
         ? 2
         : 0;
@@ -171,22 +234,48 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     }
   }
 
-  Future<void> _voice() async {
+  /// Starts or stops a voice note. Closing the editor waits for a stop that is
+  /// already under way, so its write cannot land after the final save and
+  /// leave the entry marked unfinished.
+  Future<void> _voice() => _voiceTask ??= _toggleVoice().whenComplete(() {
+    _voiceTask = null;
+  });
+
+  /// Waits for the recorder to be idle and any note to be stored. Starting can
+  /// still be under way, in which case there is a recording to stop after it.
+  Future<void> _finishVoice() async {
+    while (_recording || _voiceTask != null) {
+      await _voice();
+    }
+  }
+
+  Future<void> _toggleVoice() async {
+    final files = ref.read(attachmentServiceProvider);
     try {
       if (_recording) {
-        final path = await PlatformService.stopRecording();
-        setState(() => _recording = false);
+        final String? path;
+        try {
+          path = await PlatformService.stopRecording();
+        } finally {
+          _recording = false;
+          if (mounted) setState(() {});
+        }
         if (path != null) {
-          final name = await ref
-              .read(attachmentServiceProvider)
-              .storeFile(path);
-          await _persist(draft: true);
-          await ref.read(databaseProvider).addAttachment(_entryId!, name);
-          if (mounted) setState(() => _hasAttachments = true);
+          final name = await files.storeRecording(path);
+          await _persist(draft: _isDraft || _hasEdited);
+          await _database.addAttachment(_entryId!, name);
+          _hasAttachments = true;
+          if (mounted) setState(() {});
         }
       } else {
         final path = await PlatformService.startRecording();
-        if (path != null && mounted) setState(() => _recording = true);
+        if (path == null) return;
+        if (mounted && !_closing) {
+          setState(() => _recording = true);
+        } else {
+          // The page closed while Android was asking for the microphone.
+          await PlatformService.stopRecording();
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -229,15 +318,85 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         setState(() => _location = null);
         _dirty.add(null);
       case 'delete':
-        _closing = true;
-        await _autoSaveSub?.cancel();
-        await _persistQueue;
-        if (_entryId != null) {
-          await ref.read(databaseProvider).deleteEntry(_entryId!);
-        }
-        if (mounted) {
-          Navigator.of(context).pop();
-        }
+        await _deleteAndClose();
+    }
+  }
+
+  Future<void> _deleteAndClose() async {
+    if (_closing) return;
+    await _finishVoice();
+    if (!mounted || _closing) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final db = _database;
+    _closing = true;
+    _syncClock();
+    try {
+      await _persistQueue;
+      if (!_isBlank || _entryId != null) {
+        // Save first, so what lands in the bin is what was on the page — even
+        // if the autosave had not run yet.
+        await _persist(draft: false);
+        final id = _entryId!;
+        await db.deleteEntry(id);
+        messenger.showSnackBar(
+          undoSnackBar('Moved to recently deleted', () => db.restoreEntry(id)),
+        );
+      }
+      if (mounted) Navigator.of(context).pop();
+    } catch (_) {
+      _closing = false;
+      _syncClock();
+      messenger.showSnackBar(
+        const SnackBar(content: Text("Couldn't delete this entry. Try again.")),
+      );
+    }
+  }
+
+  /// Follows a `[[` link to another entry.
+  Future<void> _openLinked(String stableId) async {
+    final target = await _database.getEntryByStableId(stableId);
+    if (!mounted) return;
+    if (target == null || target.id == _entryId) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            target == null
+                ? 'That entry is no longer in your journal'
+                : 'You are already in that entry',
+          ),
+        ),
+      );
+      return;
+    }
+    if (!_isUntouched) {
+      try {
+        await _persist(draft: _isDraft || _hasEdited);
+      } catch (_) {
+        return; // The footer already says the save failed.
+      }
+    }
+    final id = _entryId;
+    final before = id == null ? null : await _database.getEntry(id);
+    if (!mounted) return;
+    await Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (_) => EditorScreen(entryId: target.id)));
+    if (id == null || !mounted) return;
+    // Links can lead back here, to a second editor on this same entry. If that
+    // changed it, this copy is out of date and must not be saved over it.
+    final after = await _database.getEntry(id);
+    if (!mounted) return;
+    if (after == null || after.deletedAt != null) {
+      _closing = true;
+      Navigator.of(context).pop();
+    } else if (after != before) {
+      _closing = true;
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => EditorScreen(entryId: id)),
+      );
+    } else {
+      final tags = await _database.tagsForEntry(id);
+      if (mounted) setState(() => _tags = tags);
     }
   }
 
@@ -252,7 +411,6 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && _stopwatch.isRunning) setState(() {});
     });
-    _stopwatch.start();
     _load();
   }
 
@@ -269,18 +427,22 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         _entryDate = entry.entryDate;
         _mood = entry.mood;
         _isDraft = entry.isDraft;
+        _recovered = entry.isDraft;
         _savedWritingSeconds = entry.writingSeconds;
         _lastSavedAt = entry.updatedAt;
         _tags = await db.tagsForEntry(entry.id);
         _hasAttachments = (await db.attachmentsForEntry(entry.id)).isNotEmpty;
-        doc = Document.fromJson(jsonDecode(entry.contentJson) as List);
+        doc = _readDocument(entry);
       } else {
+        // Purged since it was listed. Writing goes into a new entry; updates
+        // to a row that is gone would disappear without an error.
+        _entryId = null;
         doc = Document();
       }
     } else {
       doc = Document();
     }
-    _journalId ??= (await db.select(db.journals).get()).firstOrNull?.id;
+    _journalId ??= await db.defaultJournalId();
 
     if (!mounted) return;
     setState(() {
@@ -289,14 +451,22 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         selection: const TextSelection.collapsed(offset: 0),
       );
     });
-    _quill!.addListener(_documentShortcuts);
+    _quill!.addListener(_updateInlineTag);
     _recountWords();
 
     // Auto-save draft: debounce edits (2s quiet period) before hitting the DB.
     _bindDocument();
-    _titleController.addListener(() => _dirty.add(null));
+    // The controller also reports cursor moves, which are not edits.
+    var title = _titleController.text;
+    _titleController.addListener(() {
+      if (_titleController.text == title) return;
+      title = _titleController.text;
+      _dirty.add(null);
+    });
     _autoSaveSub = _dirty.debounceTime(const Duration(seconds: 2)).listen((_) {
-      if (!_closing && !_isEmpty) {
+      // Already saved means there is nothing to do. Saving again from behind a
+      // linked entry could overwrite a newer copy of this one.
+      if (!_closing && !_isUntouched && _savedRevision != _revision) {
         _persist(draft: true).catchError((Object e) {});
       }
     });
@@ -308,11 +478,24 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
 
     if (widget.entryId == null) {
       final saved = await db.setting('default_template');
-      if (saved != null && mounted && _isEmpty) {
+      if (saved != null && mounted && _isBlank) {
         _quill!.document = Document.fromJson(jsonDecode(saved) as List);
+        _templateText = _text;
         _bindDocument();
         _recountWords();
       }
+    }
+  }
+
+  /// The stored document, or its plain-text mirror if the rich version cannot
+  /// be read. An entry must open whatever state its formatting is in.
+  static Document _readDocument(Entry entry) {
+    try {
+      return Document.fromJson(jsonDecode(entry.contentJson) as List);
+    } catch (_) {
+      final doc = Document();
+      if (entry.plainText.isNotEmpty) doc.insert(0, entry.plainText);
+      return doc;
     }
   }
 
@@ -324,11 +507,25 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   /// Every place that replaces the document calls this again.
   void _bindDocument() {
     _docSub?.cancel();
-    _docSub = _quill!.document.changes.listen((_) {
+    final document = _quill!.document;
+    _docSub = document.changes.listen((change) {
       _recountWords();
       _dirty.add(null);
+      final inserted = change.change
+          .toList()
+          .where((op) => op.isInsert)
+          .map((op) => op.data)
+          .lastOrNull;
+      // An undo also arrives as a local insert; it is the one kind that leaves
+      // something to redo.
+      final typed =
+          inserted is String &&
+          (inserted.endsWith(' ') || inserted.endsWith('[')) &&
+          !document.hasRedo;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _documentShortcuts();
+        if (!mounted) return;
+        if (typed) _documentShortcuts();
+        _updateInlineTag();
       });
     });
   }
@@ -337,10 +534,24 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _wordCount.value = countWords(_quill!.document.toPlainText());
   }
 
-  bool get _isEmpty =>
-      _titleController.text.trim().isEmpty &&
-      _quill!.document.toPlainText().trim().isEmpty &&
-      !_hasAttachments;
+  String get _text => _quill!.document.toPlainText().trim();
+
+  /// Nothing on the page at all.
+  bool get _isBlank =>
+      _titleController.text.trim().isEmpty && _text.isEmpty && !_hasAttachments;
+
+  /// Nothing the writer added: a blank page, or a new entry that still holds
+  /// only its template. Leaving one of these must not file an entry — it would
+  /// count towards the streak without a word having been written.
+  bool get _isUntouched =>
+      _isBlank ||
+      (widget.entryId == null &&
+          _titleController.text.trim().isEmpty &&
+          !_hasAttachments &&
+          _mood == null &&
+          _location == null &&
+          _tags.isEmpty &&
+          _text == _templateText);
 
   /// Serializes writes: the debounced auto-save can fire while an attachment
   /// or tag edit is still persisting, and two overlapping runs would both see
@@ -351,23 +562,29 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     if (_quill == null || _journalId == null) return Future.value();
     // Capture the document before predictive back removes this route. The
     // queued write owns its data and never reads a disposed controller or ref.
-    final plain = _quill!.document.toPlainText().trim();
+    final plain = _text;
     final revision = _revision;
-    final value = EntriesCompanion(
-      journalId: Value(_journalId!),
-      title: Value(_titleController.text.trim()),
-      contentJson: Value(jsonEncode(_quill!.document.toDelta().toJson())),
-      plainText: Value(plain),
-      entryDate: Value(_entryDate),
-      updatedAt: Value(DateTime.now()),
-      wordCount: Value(countWords(plain)),
-      writingSeconds: Value(
-        _savedWritingSeconds + _stopwatch.elapsed.inSeconds,
-      ),
-      mood: Value(_mood),
-      location: Value(_location),
-      isDraft: Value(draft),
-    );
+    final seconds = _savedWritingSeconds + _stopwatch.elapsed.inSeconds;
+    // Reading an entry adds to the time spent on it and changes nothing else:
+    // its text stays as stored and "last written" stays the day it was written.
+    final value = _entryId != null && !_hasEdited
+        ? EntriesCompanion(
+            writingSeconds: Value(seconds),
+            isDraft: Value(draft),
+          )
+        : EntriesCompanion(
+            journalId: Value(_journalId!),
+            title: Value(_titleController.text.trim()),
+            contentJson: Value(jsonEncode(_quill!.document.toDelta().toJson())),
+            plainText: Value(plain),
+            entryDate: Value(_entryDate),
+            updatedAt: Value(DateTime.now()),
+            wordCount: Value(countWords(plain)),
+            writingSeconds: Value(seconds),
+            mood: Value(_mood),
+            location: Value(_location),
+            isDraft: Value(draft),
+          );
     final next = _persistQueue
         .then((_) async {
           if (_entryId == null) {
@@ -388,31 +605,61 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     return next;
   }
 
-  Future<void> _saveAndClose() async {
+  /// Done keeps whatever is on the page, a bare template included; Back keeps
+  /// only what the writer added.
+  Future<void> _saveAndClose({bool done = false}) async {
     if (_closing) return;
-    if (_recording) await _voice();
+    await _finishVoice();
+    if (!mounted || _closing) return;
     _closing = true;
+    _syncClock();
     try {
-      if (_isEmpty) {
-        await _discardIfEmpty();
+      if (done ? _isBlank : _isUntouched) {
+        await _discard();
       } else {
         await _persist(draft: false);
       }
       if (mounted) Navigator.of(context).pop();
     } catch (_) {
       _closing = false;
+      _syncClock();
       if (mounted) setState(() => _saveFailed = true);
     }
   }
 
-  Future<void> _discardIfEmpty() async {
-    final empty = _isEmpty;
+  /// Drops the row behind a page that ended up with nothing on it. An entry
+  /// that was only opened and looked at is left alone.
+  Future<void> _discard() async {
+    if (widget.entryId != null && !_hasEdited) return;
     await _persistQueue;
-    if (_entryId != null && empty) {
-      await _database.deleteEntry(_entryId!);
+    final id = _entryId;
+    if (id != null) {
+      await _database.deleteEntry(id);
       _entryId = null;
     }
   }
+
+  Future<bool> _confirmReplace() async =>
+      await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Replace your writing?'),
+          content: const Text(
+            'A template starts the page over. What you have written here will be removed.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Keep writing'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Replace'),
+            ),
+          ],
+        ),
+      ) ??
+      false;
 
   Future<void> _pickTemplate() async {
     final db = ref.read(databaseProvider);
@@ -425,15 +672,20 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           WritingTemplate(
             name: t['name'] as String,
             description: 'Your writing template',
-            emoji: '??',
+            emoji: '📄',
             deltaJson: t['delta'] as String,
           ),
       ],
     );
-    if (template == null || _quill == null) return;
+    if (template == null || !mounted) return;
+    if (_text.isNotEmpty && _text != _templateText) {
+      if (!await _confirmReplace() || !mounted) return;
+    }
     await db.setSetting('default_template', template.deltaJson);
+    if (!mounted) return;
     final doc = Document.fromJson(jsonDecode(template.deltaJson) as List);
     _quill!.document = doc;
+    _templateText = _text;
     _bindDocument();
     _recountWords();
     _dirty.add(null);
@@ -461,16 +713,24 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
         ),
       ),
     );
-    if (source == null) return;
-    final name = await ref
-        .read(attachmentServiceProvider)
-        .pickImage(fromCamera: source);
-    if (name == null) return;
-    // Attachments need a row to point at — make sure the draft exists.
-    if (_entryId == null) await _persist(draft: _isDraft);
-    if (_entryId != null) {
-      await ref.read(databaseProvider).addAttachment(_entryId!, name);
-      if (mounted) setState(() => _hasAttachments = true);
+    if (source == null || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final name = await ref
+          .read(attachmentServiceProvider)
+          .pickImage(fromCamera: source);
+      if (name == null) return;
+      // Attachments need a row to point at — make sure the draft exists.
+      if (_entryId == null) await _persist(draft: _isDraft);
+      if (_entryId != null) {
+        await _database.addAttachment(_entryId!, name);
+        _hasAttachments = true;
+        if (mounted) setState(() {});
+      }
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('Photo could not be added: $e')),
+      );
     }
   }
 
@@ -482,7 +742,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       context: context,
       builder: (context) => _TagPickerDialog(allTags: all, selected: _tags),
     );
-    if (result == null) return;
+    if (result == null || !mounted) return;
     setState(() => _tags = result);
     if (_entryId == null) await _persist(draft: _isDraft);
     if (_entryId != null) {
@@ -491,13 +751,17 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
   }
 
   Future<void> _pickDate() async {
+    // An imported entry can lie outside the usual range, and the picker
+    // refuses to open on a date it does not contain.
+    final first = DateTime(2000);
+    final last = lastSelectableDay(DateTime.now());
     final picked = await showDatePicker(
       context: context,
       initialDate: _entryDate,
-      firstDate: DateTime(2000),
-      lastDate: DateTime.now().add(const Duration(days: 365)),
+      firstDate: _entryDate.isBefore(first) ? _entryDate : first,
+      lastDate: _entryDate.isAfter(last) ? _entryDate : last,
     );
-    if (picked == null) return;
+    if (picked == null || !mounted) return;
     setState(
       () => _entryDate = DateTime(
         picked.year,
@@ -523,7 +787,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     _titleController.dispose();
     _editorFocus.dispose();
     _wordCount.dispose();
-    _quill?.removeListener(_documentShortcuts);
+    _quill?.removeListener(_updateInlineTag);
     _quill?.dispose();
     super.dispose();
   }
@@ -534,7 +798,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
     if (quill == null) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
-    final journals = ref.watch(journalsProvider).value ?? [];
+    // The entry's own notebook is listed even when it is archived; otherwise
+    // the picker would show no name for it.
+    final journals = (ref.watch(allJournalsProvider).value ?? <Journal>[])
+        .where((j) => !j.archived || j.id == _journalId)
+        .toList();
     final theme = Theme.of(context);
     final t = context.tokens;
 
@@ -547,7 +815,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
       canPop:
           !_recording &&
           !_saveFailed &&
-          (_isEmpty || _savedRevision == _revision),
+          _voiceTask == null &&
+          (_isUntouched || _savedRevision == _revision),
       onPopInvokedWithResult: (didPop, _) async {
         if (_closing) return;
         if (!didPop) {
@@ -555,9 +824,15 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
           return;
         }
         _closing = true;
-        final finishing = _isEmpty ? _discardIfEmpty() : _persist(draft: false);
+        _syncClock();
+        final finishing = _isUntouched ? _discard() : _persist(draft: false);
         await _autoSaveSub?.cancel();
-        await finishing;
+        try {
+          await finishing;
+        } catch (_) {
+          // The text itself was already saved, or this route could not have
+          // closed. It stays a draft and the feed offers to continue it.
+        }
       },
       child: Scaffold(
         backgroundColor: t.page,
@@ -624,7 +899,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                   ),
                   const SizedBox(width: 4),
                   FilledButton(
-                    onPressed: _saveAndClose,
+                    onPressed: () => _saveAndClose(done: true),
                     style: FilledButton.styleFrom(
                       minimumSize: const Size(64, 40),
                       padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -682,7 +957,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                           style: theme.textTheme.bodySmall,
                         ),
                       ),
-                    if (!compact && widget.entryId != null && _isDraft)
+                    if (!compact && _recovered)
                       const Padding(
                         padding: EdgeInsets.all(12),
                         child: Text(
@@ -717,9 +992,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                       _AttachmentStrip(
                         entryId: _entryId!,
                         onChanged: (hasAttachments) {
-                          if (mounted) {
-                            setState(() => _hasAttachments = hasAttachments);
-                          }
+                          _hasEdited = true;
+                          _hasAttachments = hasAttachments;
+                          if (mounted) setState(() {});
                         },
                       ),
                     if (_inlineTag != null && !compact)
@@ -731,7 +1006,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                             for (final tag
                                 in (ref.watch(tagsProvider).value ?? <Tag>[])
                                     .where(
-                                      (t) => t.name.startsWith(_inlineTag!),
+                                      (t) => t.name.toLowerCase().startsWith(
+                                        _inlineTag!.toLowerCase(),
+                                      ),
                                     ))
                               TextButton(
                                 onPressed: () async {
@@ -747,15 +1024,18 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                     ),
                                   );
                                   if (!_tags.any((t) => t.id == tag.id)) {
-                                    _tags.add(tag);
+                                    _tags = [..._tags, tag];
                                   }
-                                  await _persist(draft: true);
-                                  await ref
-                                      .read(databaseProvider)
-                                      .setEntryTags(
-                                        _entryId!,
-                                        _tags.map((t) => t.id).toList(),
-                                      );
+                                  _hasEdited = true;
+                                  try {
+                                    await _persist(draft: true);
+                                    await _database.setEntryTags(
+                                      _entryId!,
+                                      _tags.map((t) => t.id).toList(),
+                                    );
+                                  } catch (_) {
+                                    // The footer offers to retry the save.
+                                  }
                                 },
                                 child: Text('#${tag.name}'),
                               ),
@@ -771,6 +1051,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                           controller: quill,
                           focusNode: _editorFocus,
                           config: QuillEditorConfig(
+                            // Without this Quill takes a journal:// link for a
+                            // bare host name and puts https:// in front of it.
+                            customLinkPrefixes: const ['journal://'],
                             onLaunchUrl: (url) async {
                               final uri = Uri.tryParse(url);
                               if (uri == null) return;
@@ -789,17 +1072,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen>
                                 return;
                               }
                               if (uri.pathSegments.isEmpty) return;
-                              final target = await ref
-                                  .read(databaseProvider)
-                                  .getEntryByStableId(uri.pathSegments.last);
-                              if (target != null && context.mounted) {
-                                Navigator.of(context).push(
-                                  MaterialPageRoute(
-                                    builder: (_) =>
-                                        EditorScreen(entryId: target.id),
-                                  ),
-                                );
-                              }
+                              await _openLinked(uri.pathSegments.last);
                             },
                             placeholder: 'Write about today',
                             padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
@@ -1103,36 +1376,38 @@ class _AttachmentStrip extends ConsumerWidget {
               if (a.fileName.endsWith('.m4a')) {
                 return Padding(
                   padding: const EdgeInsets.only(right: 8),
-                  child: OutlinedButton.icon(
-                    onPressed: () => PlatformService.play(file.path),
-                    icon: const Icon(Icons.play_arrow),
-                    label: const Text('Voice note'),
+                  child: Row(
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          final messenger = ScaffoldMessenger.of(context);
+                          try {
+                            await PlatformService.play(file.path);
+                          } catch (_) {
+                            messenger.showSnackBar(
+                              const SnackBar(
+                                content: Text("Couldn't play this voice note"),
+                              ),
+                            );
+                          }
+                        },
+                        icon: const Icon(Icons.play_arrow),
+                        label: const Text('Voice note'),
+                      ),
+                      IconButton(
+                        tooltip: 'Remove voice note',
+                        icon: const Icon(Icons.close, size: 18),
+                        onPressed: () => _remove(context, db, a),
+                      ),
+                    ],
                   ),
                 );
               }
               return Padding(
                 padding: const EdgeInsets.only(right: 8),
                 child: GestureDetector(
-                  onTap: () => _showFull(context, file, () async {
-                    await db.removeAttachment(a.id);
-                    onChanged(
-                      (await db.attachmentsForEntry(entryId)).isNotEmpty,
-                    );
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: const Text('Photo removed'),
-                          action: SnackBarAction(
-                            label: 'Undo',
-                            onPressed: () async {
-                              await db.addAttachment(entryId, a.fileName);
-                              onChanged(true);
-                            },
-                          ),
-                        ),
-                      );
-                    }
-                  }),
+                  onTap: () =>
+                      _showFull(context, file, () => _remove(context, db, a)),
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(10),
                     child: Image.file(
@@ -1153,6 +1428,27 @@ class _AttachmentStrip extends ConsumerWidget {
     );
   }
 
+  Future<void> _remove(
+    BuildContext context,
+    AppDatabase db,
+    Attachment a,
+  ) async {
+    // Taken first: removing the last attachment takes this strip, and its
+    // context, off the screen before the message can be shown.
+    final messenger = ScaffoldMessenger.of(context);
+    await db.removeAttachment(a.id);
+    onChanged((await db.attachmentsForEntry(entryId)).isNotEmpty);
+    messenger.showSnackBar(
+      undoSnackBar(
+        a.fileName.endsWith('.m4a') ? 'Voice note removed' : 'Photo removed',
+        () async {
+          await db.addAttachment(entryId, a.fileName);
+          onChanged(true);
+        },
+      ),
+    );
+  }
+
   void _showFull(
     BuildContext context,
     File file,
@@ -1164,11 +1460,21 @@ class _AttachmentStrip extends ConsumerWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ClipRRect(
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(12),
+            // Flexible, so a tall photo shrinks to leave room for the buttons.
+            Flexible(
+              child: ClipRRect(
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(12),
+                ),
+                child: Image.file(
+                  file,
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, _, _) => const Padding(
+                    padding: EdgeInsets.all(40),
+                    child: Icon(Icons.broken_image_outlined),
+                  ),
+                ),
               ),
-              child: Image.file(file, fit: BoxFit.contain),
             ),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
@@ -1215,10 +1521,11 @@ class _TagPickerDialogState extends ConsumerState<_TagPickerDialog> {
   }
 
   Future<void> _createTag() async {
-    final name = _newTagController.text.trim().replaceAll('#', '');
+    final name = cleanTagName(_newTagController.text);
     if (name.isEmpty) return;
     final db = ref.read(databaseProvider);
     final id = await db.ensureTag(name);
+    if (!mounted) return;
     _newTagController.clear();
     setState(() {
       if (!_all.any((t) => t.id == id)) {
@@ -1239,8 +1546,10 @@ class _TagPickerDialogState extends ConsumerState<_TagPickerDialog> {
           children: [
             TextField(
               controller: _newTagController,
+              maxLength: 32,
               decoration: InputDecoration(
                 hintText: 'New tag…',
+                counterText: '',
                 suffixIcon: IconButton(
                   icon: const Icon(Icons.add),
                   onPressed: _createTag,
@@ -1278,10 +1587,15 @@ class _TagPickerDialogState extends ConsumerState<_TagPickerDialog> {
           child: const Text('Cancel'),
         ),
         FilledButton(
-          onPressed: () => Navigator.pop(
-            context,
-            _all.where((t) => _selectedIds.contains(t.id)).toList(),
-          ),
+          onPressed: () async {
+            // A tag typed but not added with + is still meant to be applied.
+            await _createTag();
+            if (!context.mounted) return;
+            Navigator.pop(
+              context,
+              _all.where((t) => _selectedIds.contains(t.id)).toList(),
+            );
+          },
           child: const Text('Apply'),
         ),
       ],

@@ -32,7 +32,11 @@ class AttachmentService {
     final dir = await attachmentsDir();
     await for (final file in dir.list()) {
       if (file is File && !referenced.contains(p.basename(file.path))) {
-        await file.delete();
+        try {
+          await file.delete();
+        } on FileSystemException {
+          // Housekeeping only. The next start tries again.
+        }
       }
     }
   }
@@ -53,6 +57,17 @@ class AttachmentService {
     final name = '${const Uuid().v4()}$ext';
     final target = await fileFor(name);
     await File(picked.path).copy(target.path);
+    return name;
+  }
+
+  /// Moves a finished recording out of the cache, leaving no second copy.
+  Future<String> storeRecording(String path) async {
+    final name = await storeFile(path);
+    try {
+      await File(path).delete();
+    } on FileSystemException {
+      // Startup clears old recordings from the cache.
+    }
     return name;
   }
 

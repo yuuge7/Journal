@@ -16,6 +16,7 @@ import '../services/backup_service.dart';
 import '../services/save_file.dart';
 import '../services/platform_service.dart';
 import '../services/readable_export_service.dart';
+import '../widgets/formatting.dart';
 import 'bin_screen.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
@@ -116,7 +117,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _export() async {
-    final summary = await ref.read(backupServiceProvider).summary();
+    final BackupSummary summary;
+    try {
+      summary = await ref.read(backupServiceProvider).summary();
+    } catch (e) {
+      _snack('Export failed: $e');
+      return;
+    }
     if (!mounted) return;
     final confirmed = await showDialog<bool>(
       context: context,
@@ -141,9 +148,32 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final password = await _askPassword(confirm: true);
     if (password == null) return;
     final service = ref.read(backupServiceProvider);
+    var missing = 0;
     try {
-      final file = await service.export(password, onProgress: _onProgress);
+      final file = await service.export(
+        password,
+        onProgress: _onProgress,
+        onMissingFiles: (count) => missing = count,
+      );
+      if (!mounted) return;
       setState(() => _progress = null);
+      if (missing > 0) {
+        await showDialog<void>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Some attachments are missing'),
+            content: Text(
+              '${missing == 1 ? '1 photo or voice note is' : '$missing photos or voice notes are'} no longer on this device and could not be included. All of your writing is in the backup.',
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Continue'),
+              ),
+            ],
+          ),
+        );
+      }
       await _deliverBackup(file.path);
     } catch (e) {
       if (mounted) setState(() => _progress = null);
@@ -152,8 +182,32 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   /// Lets the user choose where the finished backup goes.
+  ///
+  /// The prepared copy is removed again once it is saved or turned down; a
+  /// readable export would otherwise stay in the cache without a password.
+  /// A shared copy stays until a later start, as the other app may still be
+  /// reading it.
   Future<void> _deliverBackup(String path, {bool encrypted = true}) async {
+    var shared = false;
+    try {
+      shared = await _deliver(path, encrypted: encrypted);
+    } finally {
+      if (!shared) await _discardFile(path);
+    }
+  }
+
+  Future<void> _discardFile(String path) async {
+    try {
+      await File(path).delete();
+    } on FileSystemException {
+      // Startup clears old exports from the cache.
+    }
+  }
+
+  /// True if the file was handed to another app.
+  Future<bool> _deliver(String path, {required bool encrypted}) async {
     final fileName = p.basename(path);
+    if (!mounted) return false;
     final choice = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -187,6 +241,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           await PlatformService.call<void>('backupSaved');
         }
         _snack(saved ? 'Saved and verified as $fileName' : 'Save cancelled');
+        return false;
       case 'share':
         final result = await SharePlus.instance.share(
           ShareParams(
@@ -200,7 +255,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               .setSetting('last_backup', DateTime.now().toIso8601String());
           await PlatformService.call<void>('backupSaved');
         }
+        return true;
     }
+    return false;
   }
 
   Future<void> _import() async {
@@ -237,31 +294,37 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ),
     );
     if (policy == null) return;
-    final path = await const MethodChannel(
-      'journal/save_file',
-    ).invokeMethod<String>('openFile');
-    if (path == null) return;
-    final password = await _askPassword(confirm: false);
-    if (password == null) return;
-    final service = ref.read(backupServiceProvider);
+    final String? path;
     try {
+      path = await const MethodChannel(
+        'journal/save_file',
+      ).invokeMethod<String>('openFile');
+    } catch (e) {
+      _snack('That file could not be opened: $e');
+      return;
+    }
+    if (path == null) return;
+    try {
+      if (!mounted) return;
+      final password = await _askPassword(confirm: false);
+      if (password == null) return;
+      final service = ref.read(backupServiceProvider);
       final count = await service.import(
         File(path),
         password,
         duplicates: policy,
         onProgress: _onProgress,
       );
-      setState(() => _progress = null);
-      _snack('Imported $count entries');
+      _snack('Imported ${formatCount(count, 'entry', 'entries')}');
     } on WrongPasswordException {
-      setState(() => _progress = null);
       _snack('Wrong backup password');
     } on FormatException catch (e) {
-      setState(() => _progress = null);
       _snack(e.message);
     } catch (e) {
-      if (mounted) setState(() => _progress = null);
       _snack('Import failed: $e');
+    } finally {
+      if (mounted) setState(() => _progress = null);
+      await _discardFile(path);
     }
   }
 
@@ -581,8 +644,15 @@ class _PasswordDialogState extends State<_PasswordDialog> {
 
   void _submit() {
     final p = _password.text;
-    if (p.length < 4) {
-      setState(() => _error = 'At least 4 characters');
+    // Older backups may have a shorter password, so only new ones are held to
+    // the longer minimum: a stolen file can be guessed at offline, for ever.
+    final minimum = widget.confirm ? 8 : 1;
+    if (p.length < minimum) {
+      setState(
+        () => _error = widget.confirm
+            ? 'At least 8 characters'
+            : 'Enter the backup password',
+      );
       return;
     }
     if (widget.confirm && p != _repeat.text) {
@@ -604,10 +674,12 @@ class _PasswordDialogState extends State<_PasswordDialog> {
               controller: _password,
               obscureText: _obscure,
               autofocus: true,
+              onSubmitted: widget.confirm ? null : (_) => _submit(),
               decoration: InputDecoration(
                 labelText: 'Password',
                 errorText: _error,
                 suffixIcon: IconButton(
+                  tooltip: _obscure ? 'Show password' : 'Hide password',
                   icon: Icon(
                     _obscure ? Icons.visibility : Icons.visibility_off,
                   ),

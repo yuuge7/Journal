@@ -50,7 +50,13 @@ class _FeedScreenState extends ConsumerState<FeedScreen> {
   }
 
   Future<void> _bulk(bool move) async {
-    if (_selected.isEmpty) return;
+    // Only what is still listed: a filter or a deletion may have taken
+    // selected entries off the screen since they were ticked.
+    final listed = {
+      for (final e in ref.read(feedProvider).value ?? const <Entry>[]) e.id,
+    };
+    final ids = _selected.intersection(listed);
+    if (ids.isEmpty) return;
     final db = ref.read(databaseProvider);
     if (move) {
       final journals = ref.read(journalsProvider).value ?? [];
@@ -69,32 +75,16 @@ class _FeedScreenState extends ConsumerState<FeedScreen> {
           ),
         ),
       );
-      if (id != null) await db.bulkMove(_selected, id);
+      // Cancelling keeps the selection, so it does not have to be made again.
+      if (id == null) return;
+      await db.bulkMove(ids, id);
     } else {
-      final controller = TextEditingController();
       final tag = await showDialog<String>(
         context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Tag selected entries'),
-          content: TextField(
-            controller: controller,
-            maxLength: 32,
-            decoration: const InputDecoration(labelText: 'Tag'),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(context, controller.text.trim()),
-              child: const Text('Apply'),
-            ),
-          ],
-        ),
+        builder: (_) => const _BulkTagDialog(),
       );
-      controller.dispose();
-      if (tag != null && tag.isNotEmpty) await db.bulkTag(_selected, tag);
+      if (tag == null || cleanTagName(tag).isEmpty) return;
+      await db.bulkTag(ids, tag);
     }
     if (mounted) {
       setState(() {
@@ -140,6 +130,9 @@ class _FeedScreenState extends ConsumerState<FeedScreen> {
     final journals = ref.watch(journalsProvider).value ?? const <Journal>[];
     final selected = ref.watch(selectedJournalProvider);
     final query = ref.watch(searchQueryProvider);
+    final before = ref.watch(feedBeforeProvider);
+    final limit = ref.watch(feedLimitProvider);
+    ref.watch(todayProvider);
     final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
 
     return Scaffold(
@@ -148,6 +141,10 @@ class _FeedScreenState extends ConsumerState<FeedScreen> {
           SafeArea(
             bottom: false,
             child: feed.when(
+              // Each letter typed into search and each "Load older" is a new
+              // query. Swapping the list for a spinner meanwhile would rebuild
+              // the search field and lose the scroll position.
+              skipLoadingOnReload: true,
               loading: () => const _FeedLoading(),
               error: (e, st) {
                 debugPrint('feed failed: $e\n$st');
@@ -191,15 +188,20 @@ class _FeedScreenState extends ConsumerState<FeedScreen> {
                                     ?.name
                                     .toUpperCase() ??
                                 '',
-                          formatCount(
-                            entries.length,
-                            'entry',
-                            'entries',
-                          ).toUpperCase(),
+                          if (before != null)
+                            'up to ${DateFormat.yMMM().format(before)}',
+                          entries.length >= limit
+                              ? '${formatNumber(entries.length)}+ entries'
+                              : formatCount(entries.length, 'entry', 'entries'),
                         ].where((s) => s.isNotEmpty).join('  ·  '),
                         onQuery: (q) =>
                             ref.read(searchQueryProvider.notifier).set(q),
-                        onOpenSearch: () => setState(() => _searching = true),
+                        onOpenSearch: () {
+                          // Search covers everything, not just what came
+                          // before the month last jumped to.
+                          ref.read(feedBeforeProvider.notifier).set(null);
+                          setState(() => _searching = true);
+                        },
                         onCloseSearch: _closeSearch,
                         onOpenJournals: () => Navigator.of(context).push(
                           MaterialPageRoute(
@@ -246,6 +248,14 @@ class _FeedScreenState extends ConsumerState<FeedScreen> {
                                   ),
                                 ),
                             ],
+                            if (before != null)
+                              TextButton.icon(
+                                onPressed: () => ref
+                                    .read(feedBeforeProvider.notifier)
+                                    .set(null),
+                                icon: const Icon(Icons.today, size: 18),
+                                label: const Text('Back to today'),
+                              ),
                             if (entries.isNotEmpty)
                               TextButton.icon(
                                 onPressed: () => setState(() {
@@ -263,7 +273,9 @@ class _FeedScreenState extends ConsumerState<FeedScreen> {
                             if (_selecting) ...[
                               TextButton(
                                 onPressed: () => _bulk(false),
-                                child: Text('Tag (${_selected.length})'),
+                                child: Text(
+                                  'Tag (${entries.where((e) => _selected.contains(e.id)).length})',
+                                ),
                               ),
                               TextButton(
                                 onPressed: () => _bulk(true),
@@ -293,7 +305,7 @@ class _FeedScreenState extends ConsumerState<FeedScreen> {
                           ),
                         ),
                       ),
-                    if (journals.length > 1)
+                    if (journals.length > 1 || selected != null)
                       SliverToBoxAdapter(
                         child: _JournalRail(
                           journals: journals,
@@ -337,7 +349,7 @@ class _FeedScreenState extends ConsumerState<FeedScreen> {
                           onWrite: _write,
                         ),
                       ),
-                    if (entries.length >= ref.watch(feedLimitProvider))
+                    if (entries.length >= limit)
                       SliverToBoxAdapter(
                         child: TextButton(
                           onPressed: () =>
@@ -414,24 +426,23 @@ class _FeedScreenState extends ConsumerState<FeedScreen> {
 
       if (today - dayOrdinal(day) > 90) {
         final monday = DateTime(day.year, day.month, day.day - day.weekday + 1);
-        final weekEntries = entries
-            .where(
-              (e) =>
-                  dayOrdinal(e.entryDate) >= dayOrdinal(monday) &&
-                  dayOrdinal(e.entryDate) < dayOrdinal(monday) + 7,
-            )
-            .toList();
-        if (i > 0 &&
-            dayOrdinal(days[i - 1]) >= dayOrdinal(monday) &&
-            dayOrdinal(days[i - 1]) < dayOrdinal(monday) + 7) {
-          continue;
-        }
+        // The 90-day line usually falls inside a week. Its newer days are
+        // already listed one by one, so they are left out of the collapsed
+        // week — and must not make it look as if the week was already drawn.
+        bool collapsedHere(DateTime d) =>
+            today - dayOrdinal(d) > 90 &&
+            dayOrdinal(d) >= dayOrdinal(monday) &&
+            dayOrdinal(d) < dayOrdinal(monday) + 7;
+        if (i > 0 && collapsedHere(days[i - 1])) continue;
+        final weekEntries = [
+          for (final d in days.skip(i).takeWhile(collapsedHere)) ...groups[d]!,
+        ];
         children.add(
           SliverToBoxAdapter(
             child: ExpansionTile(
               title: Text('Week of ${DateFormat.yMMMd().format(monday)}'),
               subtitle: Text(
-                '${weekEntries.length} entries \u00b7 ${formatTotalTime(weekEntries.fold<int>(0, (s, e) => s + e.writingSeconds))}',
+                '${formatCount(weekEntries.length, 'entry', 'entries')} \u00b7 ${formatTotalTime(weekEntries.fold<int>(0, (s, e) => s + e.writingSeconds))}',
               ),
               leading: SizedBox(
                 width: 10,
@@ -625,11 +636,13 @@ class _FeedHeader extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final t = context.tokens;
     final text = Theme.of(context).textTheme;
-    final now = DateTime.now();
+    final now = ref.watch(todayProvider);
     final streak = ref.watch(streaksProvider).value;
-    final entries = ref.watch(feedProvider).value ?? const <Entry>[];
+    // Not the feed: that is filtered by notebook and month, and today's entry
+    // is written whether or not the current filter shows it.
+    final entries = ref.watch(insightsProvider).value ?? const <EntryInsight>[];
     final wroteToday = entries.any(
-      (e) => !e.isDraft && dayOrdinal(e.entryDate) == dayOrdinal(now),
+      (e) => dayOrdinal(e.entryDate) == dayOrdinal(now),
     );
 
     final facts = <String>[
@@ -840,10 +853,10 @@ class _DayHeading extends StatelessWidget {
       child: Tooltip(
         excludeFromSemantics: true,
         message:
-            '$count entries \u00b7 ${formatTotalTime(seconds)} at the page',
+            '${formatCount(count, 'entry', 'entries')} \u00b7 ${formatTotalTime(seconds)} at the page',
         child: SpineRail(
           node: isToday ? SpineNode.today : SpineNode.day,
-          weight: (seconds / 3600).clamp(0.0, 1.0),
+          weight: (seconds / 2700).clamp(0.0, 1.0),
           capTop: isFirst,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(0, 14, 20, 6),
@@ -916,7 +929,10 @@ class _ThrowbackBand extends ConsumerWidget {
     final t = context.tokens;
     final text = Theme.of(context).textTheme;
     final entries = ref.watch(throwbackProvider).value ?? const <Entry>[];
-    final week = ref.watch(memoriesProvider('week')).value ?? const <Entry>[];
+    final shown = {for (final e in entries) e.id};
+    final week = (ref.watch(memoriesProvider('week')).value ?? const <Entry>[])
+        .where((e) => !shown.contains(e.id))
+        .toList();
     final first =
         (ref.watch(memoriesProvider('first')).value ?? const <Entry>[])
             .where(
@@ -949,7 +965,7 @@ class _ThrowbackBand extends ConsumerWidget {
               padding: const EdgeInsets.fromLTRB(20, 9, 20, 1),
               child: Text('THIS WEEK LAST YEAR', style: text.utility),
             ),
-          for (final e in week.take(2)) _ThrowbackRow(entry: e),
+          for (final e in week.take(2)) _ThrowbackRow(entry: e, dated: true),
           if (first.isNotEmpty && entries.isEmpty && week.isEmpty) ...[
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 9, 20, 1),
@@ -976,14 +992,21 @@ class _ThrowbackBand extends ConsumerWidget {
 /// reading face: this band is an index into older entries, not a place to read
 /// them, and setting it as prose made it outrank today's writing underneath.
 class _ThrowbackRow extends StatelessWidget {
-  const _ThrowbackRow({required this.entry});
+  const _ThrowbackRow({required this.entry, this.dated = false});
   final Entry entry;
+
+  /// Show the date rather than how many years ago it was.
+  final bool dated;
 
   @override
   Widget build(BuildContext context) {
     final t = context.tokens;
     final text = Theme.of(context).textTheme;
-    final years = DateTime.now().year - entry.entryDate.year;
+    // Whole years: an entry from last December is not a year old in January.
+    final now = DateTime.now(), day = entry.entryDate;
+    final beforeAnniversary =
+        now.month < day.month || (now.month == day.month && now.day < day.day);
+    final years = dated ? 0 : now.year - day.year - (beforeAnniversary ? 1 : 0);
     final title = entry.title.trim().isNotEmpty
         ? entry.title.trim()
         : entryPreview(entry.plainText);
@@ -1156,6 +1179,45 @@ class _FeedEmpty extends StatelessWidget {
       ),
     );
   }
+}
+
+class _BulkTagDialog extends StatefulWidget {
+  const _BulkTagDialog();
+
+  @override
+  State<_BulkTagDialog> createState() => _BulkTagDialogState();
+}
+
+class _BulkTagDialogState extends State<_BulkTagDialog> {
+  // Owned by the dialog: it is still on screen, animating out, after
+  // `showDialog` returns.
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Tag selected entries'),
+    content: TextField(
+      controller: _controller,
+      maxLength: 32,
+      decoration: const InputDecoration(labelText: 'Tag'),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      TextButton(
+        onPressed: () => Navigator.pop(context, _controller.text),
+        child: const Text('Apply'),
+      ),
+    ],
+  );
 }
 
 class _StickyDay extends SliverPersistentHeaderDelegate {

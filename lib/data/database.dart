@@ -109,6 +109,26 @@ int countWords(String text) {
   return trimmed.split(RegExp(r'\s+')).length;
 }
 
+/// [text] cut to at most [max] UTF-16 units without splitting a character.
+///
+/// The length limits on names and tags are checked in UTF-16 units, while text
+/// fields count what the reader sees, so a name full of emoji can pass the
+/// field and still be refused by the table.
+String clipText(String text, int max) {
+  if (text.length <= max) return text;
+  final unit = text.codeUnitAt(max);
+  final splitsPair = unit >= 0xDC00 && unit <= 0xDFFF;
+  return text.substring(0, splitsPair ? max - 1 : max).trimRight();
+}
+
+/// A tag as it is stored: no surrounding space and no leading `#`, which the
+/// screens add back when they show it.
+String cleanTagName(String name) =>
+    clipText(name.trim().replaceFirst(RegExp(r'^[#\s]+'), ''), 32);
+
+/// Last day the calendar, the year grid and the date picker can reach.
+DateTime lastSelectableDay(DateTime now) => DateTime(now.year + 1, 12, 31);
+
 /// Local calendar day (midnight) that [dt] falls on.
 DateTime localDay(DateTime dt) => DateTime(dt.year, dt.month, dt.day);
 
@@ -361,15 +381,45 @@ class AppDatabase extends _$AppDatabase {
             ]))
           .watch();
 
+  /// The notebook a new entry goes into when none was chosen: the first one
+  /// still in use. Never one from the bin, where the entry would be invisible
+  /// and purged along with the notebook.
+  Future<int> defaultJournalId() async {
+    final usable =
+        await (select(journals)
+              ..where((j) => j.deletedAt.isNull())
+              ..orderBy([
+                (j) => OrderingTerm.asc(j.archived),
+                (j) => OrderingTerm.asc(j.sortOrder),
+                (j) => OrderingTerm.asc(j.createdAt),
+              ])
+              ..limit(1))
+            .getSingleOrNull();
+    return usable?.id ?? await createJournal('Personal', 0xFF7A6BB5, '📔');
+  }
+
+  /// New notebooks go to the end of the list, after any custom order.
   Future<int> createJournal(String name, int color, String emoji) =>
-      into(journals).insert(
-        JournalsCompanion.insert(name: name, color: color, emoji: Value(emoji)),
-      );
+      transaction(() async {
+        final last = journals.sortOrder.max();
+        final row = await (selectOnly(
+          journals,
+        )..addColumns([last])).getSingle();
+        final highest = row.read(last);
+        return into(journals).insert(
+          JournalsCompanion.insert(
+            name: clipText(name, 64),
+            color: color,
+            emoji: Value(emoji),
+            sortOrder: Value(highest == null ? 0 : highest + 1),
+          ),
+        );
+      });
 
   Future<void> renameJournal(int id, String name, int color, String emoji) =>
       (update(journals)..where((j) => j.id.equals(id))).write(
         JournalsCompanion(
-          name: Value(name),
+          name: Value(clipText(name, 64)),
           color: Value(color),
           emoji: Value(emoji),
         ),
@@ -432,8 +482,10 @@ class AppDatabase extends _$AppDatabase {
       q.where((e) => e.journalId.equals(journalId));
     }
     if (search != null && search.trim().isNotEmpty) {
+      // Combining marks belong to the word they sit on; splitting there would
+      // break search in every script that writes vowels as marks.
       final terms = RegExp(
-        r'[\p{L}\p{N}_]+',
+        r'[\p{L}\p{N}\p{M}]+',
         unicode: true,
       ).allMatches(search).map((m) => '"${m[0]}"*').join(' AND ');
       if (terms.isNotEmpty) {
@@ -442,6 +494,7 @@ class AppDatabase extends _$AppDatabase {
         final tagTerm = search
             .trim()
             .replaceFirst(RegExp(r'^#'), '')
+            .replaceAllMapped(RegExp(r'[\\%_]'), (m) => '\\${m[0]}')
             .replaceAll("'", "''");
         q.where(
           (e) =>
@@ -452,7 +505,7 @@ class AppDatabase extends _$AppDatabase {
               (titlesOnly
                   ? const Constant(false)
                   : CustomExpression<bool>(
-                      "entries.id IN (SELECT entry_id FROM entry_tags JOIN tags ON tags.id = entry_tags.tag_id WHERE tags.name LIKE '%$tagTerm%')",
+                      "entries.id IN (SELECT entry_id FROM entry_tags JOIN tags ON tags.id = entry_tags.tag_id WHERE tags.name LIKE '%$tagTerm%' ESCAPE '\\')",
                       watchedTables: [tags, entryTags],
                     )),
         );
@@ -502,10 +555,22 @@ class AppDatabase extends _$AppDatabase {
       (update(entries)..where((e) => e.id.equals(id))).write(
         EntriesCompanion(deletedAt: Value(DateTime.now())),
       );
-  Future<void> restoreEntry(int id) =>
-      (update(entries)..where((e) => e.id.equals(id))).write(
-        const EntriesCompanion(deletedAt: Value(null)),
-      );
+
+  /// Takes an entry out of the bin. If its notebook is in the bin too, the
+  /// notebook comes back with it: otherwise the entry would leave the bin
+  /// without showing up anywhere, and be purged with the notebook later.
+  Future<void> restoreEntry(int id) => transaction(() async {
+    await (update(entries)..where((e) => e.id.equals(id))).write(
+      const EntriesCompanion(deletedAt: Value(null)),
+    );
+    final entry = await getEntry(id);
+    if (entry != null) {
+      await (update(journals)..where(
+            (j) => j.id.equals(entry.journalId) & j.deletedAt.isNotNull(),
+          ))
+          .write(const JournalsCompanion(deletedAt: Value(null)));
+    }
+  });
   Stream<List<Entry>> watchBin() =>
       (select(entries)
             ..where((e) => e.deletedAt.isNotNull())
@@ -537,7 +602,9 @@ class AppDatabase extends _$AppDatabase {
         EntriesCompanion(journalId: Value(journalId)),
       );
   Future<void> bulkTag(Set<int> ids, String name) => transaction(() async {
-    final tag = await ensureTag(name);
+    final cleaned = cleanTagName(name);
+    if (cleaned.isEmpty) return;
+    final tag = await ensureTag(cleaned);
     for (final id in ids) {
       await into(entryTags).insert(
         EntryTagsCompanion.insert(entryId: id, tagId: tag),
@@ -635,17 +702,18 @@ class AppDatabase extends _$AppDatabase {
   }
 
   Future<int> ensureTag(String name) async {
+    final stored = clipText(name.trim(), 32);
     final existing = await (select(
       tags,
-    )..where((t) => t.name.equals(name.trim()))).getSingleOrNull();
+    )..where((t) => t.name.equals(stored))).getSingleOrNull();
     if (existing != null) return existing.id;
-    return into(tags).insert(TagsCompanion.insert(name: name.trim()));
+    return into(tags).insert(TagsCompanion.insert(name: stored));
   }
 
   Future<void> setEntryTags(int entryId, List<int> tagIds) => transaction(
     () async {
       await (delete(entryTags)..where((et) => et.entryId.equals(entryId))).go();
-      for (final tagId in tagIds) {
+      for (final tagId in tagIds.toSet()) {
         await into(
           entryTags,
         ).insert(EntryTagsCompanion.insert(entryId: entryId, tagId: tagId));
@@ -730,14 +798,11 @@ class AppDatabase extends _$AppDatabase {
   // Throwback / "On this day"
   // -------------------------------------------------------------------------
 
-  /// How many years back "on this day" looks. Well past a lifetime of
-  /// journaling, and the date picker cannot reach further than year 2000.
-
   /// Entries from previous years whose entryDate falls on the same day + month
   /// as [today].
   ///
-  /// Matching is a union of local-midnight day ranges, one per past year, so
-  /// the comparison stays in local time and DST cannot shift a day.
+  /// Matching uses the `month_day` key, computed in local time when the entry
+  /// is written, so DST cannot shift a day.
   Stream<List<Entry>> watchThrowback(DateTime today) {
     return (select(entries)
           ..where(
@@ -751,8 +816,8 @@ class AppDatabase extends _$AppDatabase {
         .watch();
   }
 
-  Stream<List<Entry>> watchMemories(String kind) {
-    final now = DateTime.now();
+  Stream<List<Entry>> watchMemories(String kind, {DateTime? today}) {
+    final now = today ?? DateTime.now();
     final q = select(entries)
       ..where((e) => _visible(e) & e.isDraft.equals(false));
     if (kind == 'first') {
@@ -835,8 +900,8 @@ class AppDatabase extends _$AppDatabase {
   }
 
   /// Streaks = consecutive calendar days with at least one entry.
-  Stream<StreakInfo> watchStreaks() =>
-      _watchEntryDates().map((dates) => computeStreaks(dates));
+  Stream<StreakInfo> watchStreaks({DateTime? today}) =>
+      _watchEntryDates().map((dates) => computeStreaks(dates, now: today));
 
   Stream<GlobalStats> watchGlobalStats() {
     return customSelect(
@@ -844,7 +909,7 @@ class AppDatabase extends _$AppDatabase {
       "(SELECT COUNT(*) FROM entries WHERE is_draft = 0 AND deleted_at IS NULL AND journal_id IN (SELECT id FROM journals WHERE deleted_at IS NULL)) AS total_entries, "
       "(SELECT COALESCE(SUM(word_count), 0) FROM entries WHERE is_draft = 0 AND deleted_at IS NULL AND journal_id IN (SELECT id FROM journals WHERE deleted_at IS NULL)) AS total_words, "
       "(SELECT COALESCE(SUM(writing_seconds), 0) FROM entries WHERE is_draft = 0 AND deleted_at IS NULL AND journal_id IN (SELECT id FROM journals WHERE deleted_at IS NULL)) AS total_seconds, "
-      "(SELECT COUNT(*) FROM attachments JOIN entries ON entries.id = attachments.entry_id WHERE entries.deleted_at IS NULL AND entries.journal_id IN (SELECT id FROM journals WHERE deleted_at IS NULL)) AS total_attachments",
+      "(SELECT COUNT(*) FROM attachments JOIN entries ON entries.id = attachments.entry_id WHERE entries.is_draft = 0 AND entries.deleted_at IS NULL AND entries.journal_id IN (SELECT id FROM journals WHERE deleted_at IS NULL)) AS total_attachments",
       readsFrom: {entries, attachments, journals},
     ).watchSingle().map((row) {
       final totalEntries = row.read<int>('total_entries');
@@ -861,8 +926,8 @@ class AppDatabase extends _$AppDatabase {
 
   /// Entries per day over the 30 days ending today, oldest first. Entries
   /// dated in the future are left out — the chart only draws these 30 days.
-  Stream<List<DayCount>> watchLast30DaysActivity() {
-    final now = DateTime.now();
+  Stream<List<DayCount>> watchLast30DaysActivity({DateTime? today}) {
+    final now = today ?? DateTime.now();
     final start = DateTime(now.year, now.month, now.day - 29);
     final end = DateTime(now.year, now.month, now.day + 1);
     return _watchEntryDates(

@@ -8,6 +8,7 @@ import '../providers.dart';
 import '../theme/app_theme.dart';
 import '../theme/tokens.dart';
 import '../widgets/entry_row.dart';
+import '../widgets/formatting.dart';
 import '../widgets/nav_bar.dart';
 import '../widgets/year_grid.dart';
 import 'editor_screen.dart';
@@ -30,6 +31,18 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> {
   DateTime _selectedDay = DateTime.now();
   bool? _week;
 
+  static final _firstDay = DateTime(2000);
+
+  /// Moves to [day], kept inside the range the calendar grid can show.
+  void _focus(DateTime day) {
+    final last = lastSelectableDay(DateTime.now());
+    _focusedMonth = day.isBefore(_firstDay)
+        ? _firstDay
+        : day.isAfter(last)
+        ? last
+        : day;
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = context.tokens;
@@ -42,7 +55,9 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> {
     final counts = ref.watch(monthCountsProvider(monthKey)).value ?? const {};
     final dayKey = localDay(_selectedDay);
     final dayEntries = ref.watch(entriesOnDayProvider(dayKey));
-    final isToday = dayOrdinal(dayKey) == dayOrdinal(DateTime.now());
+    final today = ref.watch(todayProvider);
+    final lastDay = lastSelectableDay(today);
+    final isToday = dayOrdinal(dayKey) == dayOrdinal(today);
 
     return Scaffold(
       body: SafeArea(
@@ -68,7 +83,7 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> {
                       final month = await showYearJump(context);
                       if (month != null && mounted) {
                         setState(() {
-                          _focusedMonth = month;
+                          _focus(month);
                           _selectedDay = month;
                         });
                       }
@@ -77,22 +92,28 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> {
                   IconButton(
                     tooltip: 'Previous month',
                     icon: const Icon(Icons.chevron_left, size: 22),
-                    onPressed: () => setState(
-                      () => _focusedMonth = DateTime(
-                        _focusedMonth.year,
-                        _focusedMonth.month - 1,
-                      ),
-                    ),
+                    onPressed: monthKey.isAfter(_firstDay)
+                        ? () => setState(
+                            () => _focus(
+                              DateTime(monthKey.year, monthKey.month - 1),
+                            ),
+                          )
+                        : null,
                   ),
                   IconButton(
                     tooltip: 'Next month',
                     icon: const Icon(Icons.chevron_right, size: 22),
-                    onPressed: () => setState(
-                      () => _focusedMonth = DateTime(
-                        _focusedMonth.year,
-                        _focusedMonth.month + 1,
-                      ),
-                    ),
+                    onPressed:
+                        DateTime(
+                          monthKey.year,
+                          monthKey.month + 1,
+                        ).isAfter(lastDay)
+                        ? null
+                        : () => setState(
+                            () => _focus(
+                              DateTime(monthKey.year, monthKey.month + 1),
+                            ),
+                          ),
                   ),
                 ],
               ),
@@ -129,8 +150,8 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> {
                     CalendarFormat.month: 'Month',
                     CalendarFormat.week: 'Week',
                   },
-                  firstDay: DateTime(2000),
-                  lastDay: DateTime.now().add(const Duration(days: 366)),
+                  firstDay: _firstDay,
+                  lastDay: lastDay,
                   focusedDay: _focusedMonth,
                   selectedDayPredicate: (day) => isSameDay(day, _selectedDay),
                   onDaySelected: (selected, focused) => setState(() {
@@ -233,7 +254,11 @@ class _CalendarScreenState extends ConsumerState<CalendarScreen> {
       floatingActionButton: WriteButton(
         label: isToday ? 'Write' : 'Write here',
         onPressed: () => Navigator.of(context).push(
-          MaterialPageRoute(builder: (_) => EditorScreen(initialDate: dayKey)),
+          MaterialPageRoute(
+            // Today's entries keep the time they were started, so they sort
+            // among the others written today.
+            builder: (_) => EditorScreen(initialDate: isToday ? null : dayKey),
+          ),
         ),
       ),
     );
@@ -278,17 +303,22 @@ class _DayCell extends StatelessWidget {
             (.15 + seconds! / 2700).clamp(0, 1),
           );
     final border = !isSelected && isToday ? t.accent : null;
-    final label = isSelected
+    final wanted = isSelected
         ? t.ground
         : muted
         ? t.hairline
         : isToday
         ? t.accent
         : t.ink;
+    // The fill darkens with the time spent writing, until the usual colour can
+    // no longer be read on it.
+    final label = fill == null || isSelected
+        ? wanted
+        : readableOn(fill, [wanted, t.ink, t.ground]);
 
     return Semantics(
       label:
-          '${DateFormat.yMMMMd().format(day)}, $count entries, ${(seconds ?? 0) ~/ 60} minutes written',
+          '${DateFormat.yMMMMd().format(day)}, ${formatCount(count, 'entry', 'entries')}, ${formatCount((seconds ?? 0) ~/ 60, 'minute', 'minutes')} written',
       selected: isSelected,
       child: Center(
         child: Container(
@@ -320,6 +350,22 @@ class _DayCell extends StatelessWidget {
     );
   }
 }
+
+double _contrast(Color a, Color b) {
+  final x = a.computeLuminance(), y = b.computeLuminance();
+  return x > y ? (x + .05) / (y + .05) : (y + .05) / (x + .05);
+}
+
+/// The first of [choices] that can be read on [fill] (4.5:1).
+///
+/// Mid-tones are too close to both the ink and the ground. One of black and
+/// white always passes there.
+@visibleForTesting
+Color readableOn(Color fill, List<Color> choices) => [
+  ...choices,
+  Colors.black,
+  Colors.white,
+].firstWhere((c) => _contrast(fill, c) >= 4.5);
 
 class _DayMessage extends StatelessWidget {
   const _DayMessage({required this.title, required this.body});

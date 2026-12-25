@@ -1,12 +1,16 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider/path_provider.dart';
 import 'data/database.dart';
 import 'providers.dart';
 import 'screens/home_screen.dart';
 import 'screens/editor_screen.dart';
+import 'services/backup_service.dart';
 import 'services/platform_service.dart';
 import 'theme/app_theme.dart';
 
@@ -31,11 +35,13 @@ class _JournalAppState extends ConsumerState<JournalApp>
   bool _pendingWrite = false;
   String? _lockError;
   String? _startupError;
+  Timer? _midnight;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _armMidnight();
     PlatformService.channel.setMethodCallHandler((call) async {
       if (call.method == 'write') {
         _pendingWrite = true;
@@ -45,6 +51,36 @@ class _JournalAppState extends ConsumerState<JournalApp>
     _initialize();
   }
 
+  /// Moves the app on to the next day while it stays open.
+  void _armMidnight() {
+    _midnight?.cancel();
+    final now = DateTime.now();
+    final next = DateTime(now.year, now.month, now.day + 1);
+    _midnight = Timer(next.difference(now) + const Duration(seconds: 1), () {
+      ref.read(todayProvider.notifier).refresh();
+      _armMidnight();
+    });
+  }
+
+  /// Clearing leftovers must never stand between someone and their journal, so
+  /// a file that cannot be deleted is left for the next start.
+  Future<void> _tidyUp(AppDatabase db) async {
+    try {
+      final files = await db.select(db.attachments).get();
+      await ref
+          .read(attachmentServiceProvider)
+          .sweep(files.map((a) => a.fileName).toSet());
+    } catch (e) {
+      debugPrint('attachment sweep skipped: $e');
+    }
+    // Not awaited: nothing on screen depends on it.
+    unawaited(
+      getTemporaryDirectory()
+          .then(BackupService.clearStaleFiles)
+          .catchError((Object e) => debugPrint('cache tidy skipped: $e')),
+    );
+  }
+
   Future<void> _initialize() async {
     if (mounted) setState(() => _startupError = null);
     try {
@@ -52,12 +88,11 @@ class _JournalAppState extends ConsumerState<JournalApp>
       final lock = await db.setting('app_lock') == 'true';
       await PlatformService.secure(await db.setting('secure_screen') == 'true');
       await db.purgeBin();
-      final files = await db.select(db.attachments).get();
-      await ref
-          .read(attachmentServiceProvider)
-          .sweep(files.map((a) => a.fileName).toSet());
-      _pendingWrite =
-          await PlatformService.call<String>('launchAction') == 'write';
+      await _tidyUp(db);
+      // The shortcut may already have reported itself through the channel.
+      if (await PlatformService.call<String>('launchAction') == 'write') {
+        _pendingWrite = true;
+      }
       if (!mounted) return;
       setState(() {
         _locked = lock;
@@ -111,8 +146,20 @@ class _JournalAppState extends ConsumerState<JournalApp>
     }
   }
 
+  /// While locked, Back must not reach the screens behind the lock: it would
+  /// close an open entry that nobody has unlocked.
+  @override
+  Future<bool> didPopRoute() async => _ready && _locked;
+  @override
+  bool handleStartBackGesture(PredictiveBackEvent backEvent) =>
+      _ready && _locked;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      ref.read(todayProvider.notifier).refresh();
+      _armMidnight();
+    }
     if (state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused) {
       if (!_authenticating &&
@@ -124,6 +171,7 @@ class _JournalAppState extends ConsumerState<JournalApp>
 
   @override
   void dispose() {
+    _midnight?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     PlatformService.channel.setMethodCallHandler(null);
     super.dispose();
@@ -189,7 +237,16 @@ class _JournalAppState extends ConsumerState<JournalApp>
                 ),
         child: Stack(
           children: [
-            Offstage(offstage: !_ready || _locked, child: child),
+            // Hidden is not enough: without the other two, a focused editor
+            // keeps the keyboard and takes typing from behind the lock, and
+            // its writing clock keeps running.
+            Offstage(
+              offstage: !_ready || _locked,
+              child: ExcludeFocus(
+                excluding: !_ready || _locked,
+                child: TickerMode(enabled: _ready && !_locked, child: child!),
+              ),
+            ),
             if (!_ready)
               Positioned.fill(
                 child: Material(

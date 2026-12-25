@@ -3,12 +3,31 @@ import 'package:flutter/material.dart';
 
 import '../data/database.dart';
 
+/// Where [query] is in [text], ignoring case.
+///
+/// Matched on [text] itself rather than on a lower-cased copy: lower-casing
+/// can change the length ('İ' becomes two units), and offsets from the copy
+/// then point at the wrong characters or past the end.
+Match? _findQuery(String text, String query) {
+  final term = query.trim();
+  if (term.isEmpty) return null;
+  return RegExp(
+    RegExp.escape(term),
+    caseSensitive: false,
+    unicode: true,
+  ).firstMatch(text);
+}
+
 String entryPreview(String plainText, {String query = ''}) {
   final normalized = plainText.replaceAll(RegExp(r'\s+'), ' ').trim();
-  final index = query.trim().isEmpty
-      ? -1
-      : normalized.toLowerCase().indexOf(query.trim().toLowerCase());
-  return index > 45 ? '…${normalized.substring(index - 35)}' : normalized;
+  final index = _findQuery(normalized, query)?.start ?? -1;
+  if (index <= 45) return normalized;
+  var start = index - 35;
+  // Never start on the second half of an emoji: text with a lone surrogate
+  // cannot be laid out and takes the whole feed down.
+  final unit = normalized.codeUnitAt(start);
+  if (unit >= 0xDC00 && unit <= 0xDFFF) start--;
+  return '…${normalized.substring(start)}';
 }
 
 TextSpan highlightedPreview(
@@ -17,17 +36,16 @@ TextSpan highlightedPreview(
   Color highlight,
   Color ink,
 ) {
-  final term = query.trim();
-  final i = term.isEmpty ? -1 : text.toLowerCase().indexOf(term.toLowerCase());
-  if (i < 0) return TextSpan(text: text);
+  final match = _findQuery(text, query);
+  if (match == null) return TextSpan(text: text);
   return TextSpan(
     children: [
-      TextSpan(text: text.substring(0, i)),
+      TextSpan(text: text.substring(0, match.start)),
       TextSpan(
-        text: text.substring(i, i + term.length),
+        text: match[0],
         style: TextStyle(backgroundColor: highlight, color: ink),
       ),
-      TextSpan(text: text.substring(i + term.length)),
+      TextSpan(text: text.substring(match.end)),
     ],
   );
 }
@@ -75,8 +93,10 @@ String formatCount(int n, String one, String many) =>
 
 /// A run of days with nothing in it, said the way a person would.
 String formatGap(int days) {
+  if (days == 1) return 'nothing for a day';
   if (days < 31) return 'nothing for $days days';
   final months = (days / 30.44).round();
+  if (months == 1) return 'nothing for a month';
   if (months < 12) return 'nothing for $months months';
   final years = (days / 365.25).round();
   return years == 1 ? 'nothing for a year' : 'nothing for $years years';
@@ -104,6 +124,7 @@ String? formatBackfill(
   if (days == 1) return 'written a day later';
   if (days < 31) return 'written $days days later';
   final months = (days / 30.44).round();
+  if (months == 1) return 'written a month later';
   if (months < 12) return 'written $months months later';
-  return 'written years later';
+  return days < 548 ? 'written a year later' : 'written years later';
 }

@@ -66,7 +66,7 @@ class InsightsPanel extends ConsumerWidget {
                   Expanded(
                     child: Tooltip(
                       message:
-                          '${hour.toString().padLeft(2, '0')}:00 · ${hours[hour]} entries',
+                          '${hour.toString().padLeft(2, '0')}:00 · ${formatCount(hours[hour], 'entry', 'entries')}',
                       child: Container(
                         margin: const EdgeInsets.symmetric(horizontal: 1),
                         height:
@@ -154,13 +154,19 @@ class InsightsPanel extends ConsumerWidget {
             if (rows.length >= n)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
-                child: Text('$n entries kept', style: text.bodySmall),
+                child: Text(
+                  '${formatCount(n, 'entry', 'entries')} kept',
+                  style: text.bodySmall,
+                ),
               ),
           for (final h in [1, 10, 50, 100])
             if (seconds >= h * 3600)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
-                child: Text('$h hours at the page', style: text.bodySmall),
+                child: Text(
+                  '${formatCount(h, 'hour', 'hours')} at the page',
+                  style: text.bodySmall,
+                ),
               ),
         ],
       ),

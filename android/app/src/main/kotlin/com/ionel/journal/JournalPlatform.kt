@@ -29,7 +29,13 @@ class JournalPlatform(private val activity: MainActivity, messenger: BinaryMesse
         channel.setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
-                    "launchAction" -> { val write = activity.intent.action == "com.ionel.journal.WRITE"; activity.intent.action = Intent.ACTION_MAIN; result.success(if (write) "write" else null) }
+                    "launchAction" -> {
+                        // Reopening from recents delivers the original intent again; that is not a new request to write.
+                        val fromRecents = activity.intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+                        val write = activity.intent.action == "com.ionel.journal.WRITE" && !fromRecents
+                        activity.intent.action = Intent.ACTION_MAIN
+                        result.success(if (write) "write" else null)
+                    }
                     "secure" -> { if (call.argument<Boolean>("enabled") == true) activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) else activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE); result.success(null) }
                     "authenticate" -> authenticate(result, call.argument<Boolean>("deviceCredentialOnly") == true)
                     "location" -> permission(Manifest.permission.ACCESS_FINE_LOCATION, result) { location(result) }
@@ -37,18 +43,35 @@ class JournalPlatform(private val activity: MainActivity, messenger: BinaryMesse
                         check(recorder == null) { "Already recording" }
                         val file = File(activity.cacheDir, "voice-${System.currentTimeMillis()}.m4a")
                         val audio = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(activity) else @Suppress("DEPRECATION") MediaRecorder()
-                        audio.setAudioSource(MediaRecorder.AudioSource.MIC)
-                        audio.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                        audio.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                        audio.setOutputFile(file.absolutePath)
-                        audio.prepare(); audio.start(); recorder = audio; recordingPath = file.absolutePath
+                        try {
+                            audio.setAudioSource(MediaRecorder.AudioSource.MIC)
+                            audio.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                            audio.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                            audio.setOutputFile(file.absolutePath)
+                            audio.prepare(); audio.start()
+                        } catch (e: Exception) { audio.release(); file.delete(); throw e }
+                        recorder = audio; recordingPath = file.absolutePath
                         result.success(file.absolutePath)
                     }
                     "stopRecording" -> {
                         val audio = recorder; recorder = null
-                        try { audio?.stop(); result.success(recordingPath) } finally { audio?.release(); recordingPath = null }
+                        val path = recordingPath; recordingPath = null
+                        // stop() throws when nothing was captured, and leaves an unusable file behind.
+                        try { audio?.stop() } catch (e: RuntimeException) { path?.let { File(it).delete() }; throw IllegalStateException("The recording was too short", e) } finally { audio?.release() }
+                        result.success(path)
                     }
-                    "play" -> { player?.release(); player = MediaPlayer().apply { setDataSource(call.argument<String>("path")!!); prepare(); setOnCompletionListener { it.release(); player = null }; start() }; result.success(null) }
+                    "play" -> {
+                        player?.release(); player = null
+                        val next = MediaPlayer()
+                        try {
+                            next.setDataSource(call.argument<String>("path")!!)
+                            next.prepare()
+                            next.setOnCompletionListener { it.release(); if (player === it) player = null }
+                            next.start()
+                        } catch (e: Exception) { next.release(); throw e }
+                        player = next
+                        result.success(null)
+                    }
                     "reminders" -> {
                         val days = call.argument<Int>("days") ?: 0
                         val enable = { prefs.edit().putInt("reminder_days", days).putLong("reminder_started", System.currentTimeMillis()).apply(); scheduleReminder(activity); result.success(null) }
@@ -63,9 +86,16 @@ class JournalPlatform(private val activity: MainActivity, messenger: BinaryMesse
             } catch (e: Exception) { result.error("PLATFORM", e.message, null) }
         }
     }
-    fun openWriter() { channel.invokeMethod("write", null) }
+    fun openWriter() {
+        // Used up here. Left on the intent, it would open the editor again whenever the activity is recreated.
+        activity.intent.action = Intent.ACTION_MAIN
+        channel.invokeMethod("write", null)
+    }
+    /** Android 12 lets people share only an approximate location. That is a yes. */
+    private fun granted(name: String) = activity.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED ||
+        name == Manifest.permission.ACCESS_FINE_LOCATION && activity.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
     private fun permission(name: String, result: MethodChannel.Result, action: () -> Unit) {
-        if (activity.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED) { action(); return }
+        if (granted(name)) { action(); return }
         if (permissionResult != null) { result.error("BUSY", "Another permission request is open", null); return }
         permissionAction = action; permissionResult = result
         activity.requestPermissions(if (name == Manifest.permission.ACCESS_FINE_LOCATION) arrayOf(name, Manifest.permission.ACCESS_COARSE_LOCATION) else arrayOf(name), 4930)
@@ -75,9 +105,12 @@ class JournalPlatform(private val activity: MainActivity, messenger: BinaryMesse
         val last = manager.getProviders(true).mapNotNull { provider -> try { manager.getLastKnownLocation(provider) } catch (_: SecurityException) { null } }.maxByOrNull { it.time }
         fun deliver(value: android.location.Location) { result.success(String.format(java.util.Locale.US, "%.4f, %.4f", value.latitude, value.longitude)) }
         if (last != null && System.currentTimeMillis() - last.time < 300000) { deliver(last); return }
+        val precise = activity.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val provider = when {
-            manager.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+            precise && manager.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
             manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+            // Since Android 12 the satellite provider also answers with an approximate place.
+            Build.VERSION.SDK_INT >= 31 && manager.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
             else -> { result.error("NO_FIX", "Turn on device location to add a place. Journal never requests it automatically.", null); return }
         }
         var finished = false
@@ -95,7 +128,7 @@ class JournalPlatform(private val activity: MainActivity, messenger: BinaryMesse
     fun onPermissionResult(code: Int, grants: IntArray) {
         if (code != 4930) return
         val action = permissionAction; val result = permissionResult; permissionAction = null; permissionResult = null
-        if (grants.firstOrNull() == PackageManager.PERMISSION_GRANTED) try { action?.invoke() } catch (e: Exception) { result?.error("PLATFORM", e.message, null) }
+        if (grants.any { it == PackageManager.PERMISSION_GRANTED }) try { action?.invoke() } catch (e: Exception) { result?.error("PLATFORM", e.message, null) }
         else result?.error("DENIED", "Permission was not granted", null)
     }
     private fun authenticate(result: MethodChannel.Result, deviceCredentialOnly: Boolean) {
@@ -146,7 +179,8 @@ class JournalPlatform(private val activity: MainActivity, messenger: BinaryMesse
             alarm.cancel(intent)
             val days = prefs.getInt("reminder_days", 0)
             if (days <= 0) return
-            val last = prefs.getLong("last_backup", 0).let { if (it == 0L) prefs.getLong("reminder_started", System.currentTimeMillis()) else it }
+            val backup = prefs.getLong("last_backup", 0).let { if (it == 0L) prefs.getLong("reminder_started", System.currentTimeMillis()) else it }
+            val last = maxOf(backup, prefs.getLong("last_reminded", 0))
             alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, maxOf(System.currentTimeMillis() + 60000, last + days.toLong() * 86400000), intent)
         }
     }
@@ -160,5 +194,8 @@ class BackupReminder : BroadcastReceiver() {
         val open = PendingIntent.getActivity(context, 42, Intent(context, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notification = (if (Build.VERSION.SDK_INT >= 26) Notification.Builder(context, "backup") else @Suppress("DEPRECATION") Notification.Builder(context)).setSmallIcon(R.drawable.ic_notification).setContentTitle("Keep a copy of your journal").setContentText("It is time to export a backup. Your writing stays on your device.").setContentIntent(open).setAutoCancel(true).build()
         if (Build.VERSION.SDK_INT < 33 || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) manager.notify(41, notification)
+        // An alarm fires once. Without this the first ignored reminder would also be the last.
+        context.getSharedPreferences("journal_platform", Context.MODE_PRIVATE).edit().putLong("last_reminded", System.currentTimeMillis()).apply()
+        JournalPlatform.scheduleReminder(context)
     }
 }
